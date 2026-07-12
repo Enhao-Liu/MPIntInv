@@ -199,7 +199,7 @@ The input sizes are summarized below.  Each support size is the number of
 distinct compressed grades in the corresponding support, not necessarily the
 number of generators when several generators have the same grade.
 
-| Data set | Compressed grid | $\lvert\operatorname{supp}(P_0)\rvert$ | $\lvert\operatorname{supp}(P_1)\rvert$ | $\lvert\operatorname{supp}(Q^0)\rvert$ | $\lvert\operatorname{supp}(Q^1)\rvert$ |
+| Data set | Compressed grid | `supp(P_0)` size | `supp(P_1)` size | `supp(Q^0)` size | `supp(Q^1)` size |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Two circles | `643 x 200` | 79 | 79 | 73 | 152 |
 | Chromatic four circles | `1870 x 2` | 409 | 409 | 388 | 625 |
