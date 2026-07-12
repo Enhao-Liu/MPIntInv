@@ -467,7 +467,7 @@ MPIntInv is developed by the MPIntInv contributors in connection with ongoing
 work on several interval-based invariants for multiparameter persistence.
 
 The current contributors are Hideto Asashiba, Justin Desrochers, Ondřej
-Draganov, Kaito Endo, and Etienne Gauthie, listed alphabetically by
+Draganov, Kaito Endo, and Etienne Gauthier, listed alphabetically by
 family name.
 
 The representation-level workflow builds on the
