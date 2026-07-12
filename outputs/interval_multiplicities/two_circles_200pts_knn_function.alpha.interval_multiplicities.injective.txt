@@ -1,6 +1,5 @@
 # finite_grid_interval_multiplicities
 # source_kind: injective_copresentation
-# source_path: outputs/resolution_computation/two_circles_200pts_knn_function.alpha.scc2020.finite_grid.injective_coresolution.txt
 # grid min: 0 0
 # grid max: 642 199
 # candidate_intervals: 153

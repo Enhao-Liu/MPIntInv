@@ -1,6 +1,5 @@
 # finite_grid_interval_multiplicities
 # source_kind: projective_presentation
-# source_path: outputs/resolution_computation/chromatic_four_circles_500pts_function.alpha.scc2020.finite_grid.projective_resolution.txt
 # grid min: 0 0
 # grid max: 1869 1
 # candidate_intervals: 1530

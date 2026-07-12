@@ -1,5 +1,4 @@
 # Independent of representations
-import sympy as sp
 from itertools import combinations, product
 from utils import Representation, Interval
 
@@ -272,13 +271,13 @@ def is_in_interval_Rfree(node, interval):
 # --- Compute the dimension vector of an interval representation ---
 def int_dimvec_Rfree(points, gridsize):
     rows, cols = gridsize
-    dimvec = sp.zeros(rows, cols)
+    dimvec = [[0 for _ in range(cols)] for _ in range(rows)]
     for r, c in points:
         if 0 <= r < rows and 0 <= c < cols:
-            dimvec[r, c] = 1
+            dimvec[r][c] = 1
 
     for i in range(rows - 1, -1, -1):
-        array_str = "".join(str(dimvec[i, j]) for j in range(cols))
+        array_str = "".join(str(dimvec[i][j]) for j in range(cols))
         print(array_str)
 
 # --- List rays of fixed nodes ---

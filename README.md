@@ -92,6 +92,14 @@ Existing `scc2020` chain complexes can also be used directly.  The parser and
 finite-grid compression logic are implemented in `finite_grid_cone.py` and
 `resolution_compt.py`.
 
+For large complete `scc2020` chain complexes, `scc2020_grade_tools.py` provides
+a preprocessing step before finite-grid resolution computations.  It can inspect
+grade ranges, choose or apply an Alpha/Rips-axis cutoff, subsample the two grade
+axes, and reproduce a derived `scc2020` boundary-matrix file on the selected
+compression grid.  The original complete `scc2020` file is not overwritten; the
+derived file name records the cutoff/subsampling choices, such as
+`cutoff_subx_suby`.
+
 The coefficient-field support of the point-cloud/chain-complex workflow follows
 the field support of the external `2pac` installation.  Thus, when starting from
 an imported `scc2020` complex with a supported coefficient field, the downstream
@@ -156,62 +164,73 @@ follows the candidate-pruning strategy developed in Section 3 of **[2]**.
 The current implementation includes:
 
 - interval candidate filtering on a compressed finite grid;
-- projective-presentation based interval multiplicity computation on the
-  retained candidates;
-- injective-copresentation based interval multiplicity computation for
-  cross-checking;
+- lazy candidate generation and multiplicity evaluation without storing the
+  complete intermediate candidate family;
+- projective-presentation and injective-copresentation formulas for interval
+  multiplicities;
+- automatic selection between the two formulas using measured warmup runtimes
+  and an estimated rank workload determined by the sizes of
+  `P_0/P_1` and `Q^0/Q^1` and the candidate block dimensions;
+- user-controlled process parallelism for the streaming candidate and
+  multiplicity computation: one worker preserves serial execution, while an
+  integer greater than one uses exactly that many worker processes;
 - comparison of the projective and injective multiplicity results.
 
 ### Example Timings
 
-The following timings illustrate the interval multiplicity stage on the
-precomputed finite-grid resolution and coresolution files stored in this
-repository.  They do not include point-cloud conversion, the external `2pac`
-resolution/coresolution computation, file plotting, or notebook rendering.
-Each entry reports
+The timings below report the total wall-clock time for the complete streaming
+interval multiplicity computation, including optional layer-support filters,
+candidate generation and filtering, automatic formula selection, multiplicity
+evaluation, and writing the nonzero results.  They exclude point-cloud
+conversion, the external `2pac` computation, plotting, and notebook rendering.
+All rows use the resolution/coresolution-based `crt_1` candidate filter from
+Section 3.3 of **[2]**.  The socle-layer and radical-layer filters are optional
+additional filters applied on top of `crt_1`.  Candidates passing all enabled
+filters are streamed directly into the multiplicity formula rather than stored
+as an intermediate candidate collection.
 
-```text
-interval candidate filtering time + interval multiplicity formula time
-```
+The two-circles timings are medians of three runs; the larger chromatic
+four-circles timings are from one exhaustive run per configuration.  The
+measurements were made on 2026-07-11 on a Mac Studio with an Apple M1 Max chip,
+10 CPU cores, 32 GB memory, and macOS 26.4.1.  Automatic mode selected the
+projective formula in every run.
 
-All rows use the `crt_1` candidate criterion from Section 3.3 of **[2]** as the
-baseline interval candidate filter.  The socle-layer and radical-layer filters
-are additional filters applied on top of this baseline.  The candidate-filtering
-time includes the layer-support computation required by the selected additional
-filters.  The timings were measured in a single local run on 2026-06-29 on a Mac
-Studio with an Apple M1 Max chip, 10 CPU cores, 32 GB memory, and macOS 26.4.1.
+The input sizes are summarized below.  Each support size is the number of
+distinct compressed grades in the corresponding support, not necessarily the
+number of generators when several generators have the same grade.
 
-Benchmark data:
+| Data set | Compressed grid | $\lvert\operatorname{supp}(P_0)\rvert$ | $\lvert\operatorname{supp}(P_1)\rvert$ | $\lvert\operatorname{supp}(Q^0)\rvert$ | $\lvert\operatorname{supp}(Q^1)\rvert$ |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Two circles | `643 x 200` | 79 | 79 | 73 | 152 |
+| Chromatic four circles | `1870 x 2` | 409 | 409 | 388 | 625 |
 
-- `two_circles_200pts_knn_function.alpha.scc2020`
-  - point-cloud data:
-    `data/pointcloud_examples/two_circles_200pts_knn_function.txt`
-  - `scc2020` chain complex:
-    `data/chain_complex_scc2020/two_circles_200pts_knn_function.alpha.scc2020.txt`
-  - finite-grid projective resolution:
-    `outputs/resolution_computation/two_circles_200pts_knn_function.alpha.scc2020.finite_grid.projective_resolution.txt`
-  - finite-grid injective coresolution:
-    `outputs/resolution_computation/two_circles_200pts_knn_function.alpha.scc2020.finite_grid.injective_coresolution.txt`
-  - compressed 2D grid: `643 x 200`, with grades from `(0, 0)` to `(642, 199)`
-- `chromatic_four_circles_500pts_function.alpha.scc2020`
-  - point-cloud data:
-    `data/pointcloud_examples/chromatic_four_circles_500pts_function.txt`
-  - `scc2020` chain complex:
-    `data/chain_complex_scc2020/chromatic_four_circles_500pts_function.alpha.scc2020.txt`
-  - finite-grid projective resolution:
-    `outputs/resolution_computation/chromatic_four_circles_500pts_function.alpha.scc2020.finite_grid.projective_resolution.txt`
-  - finite-grid injective coresolution:
-    `outputs/resolution_computation/chromatic_four_circles_500pts_function.alpha.scc2020.finite_grid.injective_coresolution.txt`
-  - compressed 2D grid: `1870 x 2`, with grades from `(0, 0)` to `(1869, 1)`
+| Data set | Additional filters | Intervals evaluated | Nonzero multiplicities | Total time |
+| --- | --- | ---: | ---: | ---: |
+| Two circles | Socle | 76 | 63 | 4.07s |
+| Two circles | Socle + radical | 70 | 63 | 16.98s |
+| Two circles | None | 153 | 63 | 0.094s |
+| Chromatic four circles | Socle | 7,991 | 393 | 1m30.51s |
+| Chromatic four circles | Socle + radical | 1,530 | 393 | 1m05.78s |
+| Chromatic four circles | None | 333,146 | 393 | 3m50.25s |
 
-| Data set | Additional filter configuration | Candidate filtering | Formula evaluation | Generated candidates | Retained candidates | Nonzero multiplicities |
+Parallel execution is controlled in
+`interval_multiplicities_computations_filtration_large_grid.ipynb` by
+`MULTIPLICITY_WORKERS`.  Set it to `1` for serial execution or to an integer
+greater than one to request exactly that many processes; MPIntInv does not
+override this choice automatically.  The table below reports total wall-clock
+time from one run per worker count on the same machine.  The saved nonzero
+intervals and multiplicities were identical for every worker count.
+
+| Data set | Additional filters | 1 worker | 2 workers | 4 workers | 8 workers | Best speedup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Two circles | Socle-layer filter enabled | 5.0s | 0.02s | 3,471 | 76 | 63 |
-| Two circles | Socle-layer + radical-layer filters enabled | 17.0s | 0.02s | 3,471 | 70 | 63 |
-| Two circles | Socle-layer and radical-layer filters disabled | 0.2s | 0.06s | 3,471 | 153 | 63 |
-| Chromatic four circles | Socle-layer filter enabled | 5m21.5s | 17.0s | 704,810 | 7,991 | 393 |
-| Chromatic four circles | Socle-layer + radical-layer filters enabled | 4m45.0s | 2.6s | 704,810 | 1,530 | 393 |
-| Chromatic four circles | Socle-layer and radical-layer filters disabled | 45.5s | 12m52.9s | 704,810 | 333,146 | 393 |
+| Two circles | Socle + radical | 16.56s | 17.33s | 17.76s | 18.63s | 1.00x |
+| Chromatic four circles | Socle + radical | 65.98s | 36.68s | 21.84s | 15.23s | 4.33x |
+| Chromatic four circles | None | 228.21s | 115.74s | 59.02s | 32.55s | 7.01x |
+
+Process startup dominates the small two-circles workload, so one worker is
+faster there.  Larger candidate streams benefit substantially from multiple
+workers.  `MULTIPLICITY_MAX_IN_FLIGHT_TASKS` can optionally bound queued sink
+tasks; its default is twice `MULTIPLICITY_WORKERS`.
 
 The following filtration-based invariants are planned future work:
 
@@ -269,6 +288,28 @@ The finite-grid wrapper in this repository treats `2pac` as an external command
 line tool.  The wrapper writes compatible temporary chain complexes, calls
 `2pac`, and then parses and restricts the resulting resolution data for
 downstream finite-grid interval computations.
+
+### Finite-Grid Cone Backends
+
+The finite-grid workflow in `finite_grid_cone.py` supports two cone backends.
+Both are intended to compute the same finite-grid projective resolutions and
+injective coresolutions; they differ in how the cone construction is realized
+before calling `2pac`.
+
+- `cone_backend="naive"` explicitly materializes the full finite-boundary cone
+  before running `2pac`.  This is the default reference implementation.  It is
+  easiest to inspect and debug, and it writes an explicit
+  `*.finite_grid_coned_complex.txt` file.  The drawback is that it can create
+  many artificial cone generators and become memory-heavy on large data.
+- `cone_backend="smart"` sends the compressed integer-grid complex to `2pac`
+  and asks `2pac` to apply its homology-basis cone implementation with
+  `--cone 2 --Cone 2`.  This avoids materializing the full coned complex and is
+  better suited to large point-cloud examples.  It is less transparent because
+  the cone construction happens inside `2pac`, so it should be validated against
+  `naive` on small representative examples when changing workflows.
+
+The main notebook `resolution_compt.ipynb` exposes this choice through
+`FINITE_GRID_CONE_BACKEND`.
 
 ## Installation
 
@@ -343,6 +384,7 @@ result = run_finite_grid_cone_workflow(
     output_prefix="two_circles_200pts_knn_function.alpha.scc2020",
     twopac_binary=twopac_binary,
     target_dim=1,
+    cone_backend="naive",
 )
 ```
 
@@ -401,6 +443,8 @@ Important files include:
   validation for the main finite-grid workflow;
 - `finite_grid_cone.py`: finite-grid compression and coning workflow around
   external `2pac` computations;
+- `scc2020_grade_tools.py`: grade-range inspection, cutoff/grid subsampling,
+  and non-overwriting reproduction of derived `scc2020` boundary-matrix files;
 - `finite_grid_interval_candidates.py`: interval candidate filtering on
   compressed finite grids;
 - `intmult_from_filtration.py`: interval multiplicity computations from

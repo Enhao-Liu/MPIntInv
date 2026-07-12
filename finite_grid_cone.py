@@ -2,9 +2,25 @@
 Finite-grid boundary coning without modifying 2pac.
 
 This module treats 2pac as an external executable. It can parse a complete
-scc2020 chain complex, build the finite-boundary coned chain complex over
-GF(2), call 2pac on the temporary coned scc2020 file, and extract finite-grid
-projective and injective outputs.
+scc2020 chain complex, compress its grades to a finite grid, call 2pac, and
+extract finite-grid projective and injective outputs.
+
+Two cone backends are available through ``run_finite_grid_cone_workflow``:
+
+``cone_backend="naive"``
+    Build the full finite-boundary cone
+    ``C_hat_q = C_q + C_{q-1}^x + C_{q-1}^y + C_{q-2}^{xy}`` explicitly, then
+    run 2pac on that coned chain complex. This is the direct reference
+    implementation and remains the default.
+
+``cone_backend="smart"``
+    Keep the compressed integer-grid complex and ask 2pac to apply its internal
+    homology-basis cones in both coordinate directions with ``--cone 2 --Cone 2``.
+    This avoids materializing the full finite-boundary cone and is intended for
+    larger data sets where the naive coned complex is too large.
+
+The lower-level ``run_twopac_smart_double_cone_workflow`` is also exposed for
+diagnostics and benchmarking.
 """
 
 from __future__ import annotations
@@ -135,6 +151,9 @@ class FiniteGridConeResult:
     projective_resolution: MaterializedChainComplex
     injective_coresolution: Optional[CoresolutionData]
     commands: tuple[tuple[str, ...], ...]
+    cone_backend: str = "naive"
+    smart_plan_path: Optional[Path] = None
+    compressed_input_path: Optional[Path] = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +171,136 @@ class _BasisDescriptor:
     source_dim: int
     source_index: int
     grade: Grade
+
+
+@dataclass(frozen=True)
+class BoundaryPersistenceClass:
+    """One class in a one-parameter boundary persistence calculation."""
+
+    axis: str
+    homology_dim: int
+    birth_value: int | float
+    death_value: Optional[int | float]
+    birth_cell: int
+    death_cell: Optional[int]
+    representative: tuple[int, ...]
+
+    @property
+    def is_essential(self) -> bool:
+        return self.death_value is None
+
+
+@dataclass(frozen=True)
+class BoundaryPersistenceBasis:
+    """Persistence classes obtained by forgetting one grid coordinate."""
+
+    axis: str
+    filtration_coordinate: int
+    classes_by_dim: tuple[tuple[BoundaryPersistenceClass, ...], ...]
+
+    def essential_classes(self, homology_dim: Optional[int] = None) -> tuple[BoundaryPersistenceClass, ...]:
+        classes = (
+            self.classes_by_dim[homology_dim]
+            if homology_dim is not None
+            else tuple(item for dim_classes in self.classes_by_dim for item in dim_classes)
+        )
+        return tuple(item for item in classes if item.is_essential)
+
+    def finite_classes(self, homology_dim: Optional[int] = None) -> tuple[BoundaryPersistenceClass, ...]:
+        classes = (
+            self.classes_by_dim[homology_dim]
+            if homology_dim is not None
+            else tuple(item for dim_classes in self.classes_by_dim for item in dim_classes)
+        )
+        return tuple(item for item in classes if not item.is_essential)
+
+    def to_dict(self) -> dict:
+        return {
+            "axis": self.axis,
+            "filtration_coordinate": self.filtration_coordinate,
+            "classes_by_dim": [
+                [
+                    {
+                        "axis": item.axis,
+                        "homology_dim": item.homology_dim,
+                        "birth_value": _json_number(item.birth_value),
+                        "death_value": None if item.death_value is None else _json_number(item.death_value),
+                        "birth_cell": item.birth_cell,
+                        "death_cell": item.death_cell,
+                        "representative_size": len(item.representative),
+                        "representative": list(item.representative),
+                    }
+                    for item in dim_classes
+                ]
+                for dim_classes in self.classes_by_dim
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class SmartConePlan:
+    """Diagnostic counts for replacing the full boundary cone by basis cones."""
+
+    target_dim: int
+    compression: GridCompression
+    original_term_sizes: tuple[int, ...]
+    full_cone_term_sizes: tuple[int, ...]
+    right_boundary_basis: BoundaryPersistenceBasis
+    top_boundary_basis: BoundaryPersistenceBasis
+
+    def to_dict(self) -> dict:
+        return {
+            "type": "experimental_smart_finite_grid_cone_plan",
+            "target_dim": self.target_dim,
+            "grid": self.compression.to_dict(),
+            "original_term_sizes": list(self.original_term_sizes),
+            "full_cone_term_sizes": list(self.full_cone_term_sizes),
+            "right_boundary_basis": self.right_boundary_basis.to_dict(),
+            "top_boundary_basis": self.top_boundary_basis.to_dict(),
+            "essential_class_counts": {
+                "right": [
+                    len(self.right_boundary_basis.essential_classes(dim))
+                    for dim in range(len(self.right_boundary_basis.classes_by_dim))
+                ],
+                "top": [
+                    len(self.top_boundary_basis.essential_classes(dim))
+                    for dim in range(len(self.top_boundary_basis.classes_by_dim))
+                ],
+            },
+            "finite_interval_counts": {
+                "right": [
+                    len(self.right_boundary_basis.finite_classes(dim))
+                    for dim in range(len(self.right_boundary_basis.classes_by_dim))
+                ],
+                "top": [
+                    len(self.top_boundary_basis.finite_classes(dim))
+                    for dim in range(len(self.top_boundary_basis.classes_by_dim))
+                ],
+            },
+        }
+
+
+@dataclass(frozen=True)
+class TwopacSmartDoubleConeResult:
+    """Files produced by the 2pac smart double-cone-at-infinity workflow."""
+
+    input_path: Path
+    compressed_input_path: Path
+    output_resolution_path: Path
+    plan_path: Optional[Path]
+    target_dim: int
+    cone: int
+    cone_first_parameter: int
+    command: tuple[str, ...]
+    compression: GridCompression
+    plan: SmartConePlan
+
+
+@dataclass(frozen=True)
+class _ReducedBoundary:
+    reduced_columns: tuple[frozenset[int], ...]
+    transform_columns: tuple[frozenset[int], ...]
+    pivot_to_column: dict[int, int]
 
 
 def run_finite_grid_cone_workflow(
@@ -173,9 +322,21 @@ def run_finite_grid_cone_workflow(
     verbose: bool = False,
     keep_zero_extended_resolution: bool = False,
     save_json: bool = True,
+    cone_backend: str = "naive",
+    smart_cone: int = 2,
+    smart_cone_first_parameter: int = 2,
+    smart_algorithm: str = "homology",
+    keep_smart_input: bool = True,
 ) -> FiniteGridConeResult:
     """
     Compute finite-grid projective/free and optional injective outputs.
+
+    ``cone_backend`` chooses how the finite boundary is handled. ``"naive"``
+    explicitly builds the full finite-boundary cone. ``"smart"`` calls 2pac's
+    internal smart double cone at infinity and then restricts the resulting
+    free resolution back to the finite grid. The smart backend writes files
+    with a ``.smart_double_cone`` infix so it does not overwrite naive outputs
+    in the same directory.
 
     Complete scc2020 inputs are parsed directly. Other 2pac-supported input
     kinds are first exported with ``--save-complex-scc``; current 2pac releases
@@ -187,6 +348,34 @@ def run_finite_grid_cone_workflow(
     (``--nohomology``), which is the stable CLI path for saving the corresponding
     homology free resolution of the coned complex.
     """
+    normalized_backend = cone_backend.strip().lower().replace("-", "_")
+    if normalized_backend in {"smart", "twopac_smart", "smart_double_cone"}:
+        return _run_smart_finite_grid_cone_workflow(
+            input_path,
+            input_kind=input_kind,
+            output_dir=output_dir,
+            output_prefix=output_prefix,
+            twopac_binary=twopac_binary,
+            target_dim=target_dim,
+            save_injective=save_injective,
+            samples=samples,
+            chunkdim=chunkdim,
+            chain_chunk=chain_chunk,
+            flip_grading=flip_grading,
+            sfd=sfd,
+            truncate=truncate,
+            timeout=timeout,
+            verbose=verbose,
+            keep_zero_extended_resolution=keep_zero_extended_resolution,
+            save_json=save_json,
+            smart_cone=smart_cone,
+            smart_cone_first_parameter=smart_cone_first_parameter,
+            smart_algorithm=smart_algorithm,
+            keep_smart_input=keep_smart_input,
+        )
+    if normalized_backend not in {"naive", "full", "full_finite_grid"}:
+        raise ValueError("cone_backend must be 'naive' or 'smart'.")
+
     source_path = _require_existing_file(input_path)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -295,6 +484,136 @@ def run_finite_grid_cone_workflow(
         projective_resolution=projective,
         injective_coresolution=injective,
         commands=tuple(commands),
+        cone_backend="naive",
+    )
+
+
+def _run_smart_finite_grid_cone_workflow(
+    input_path: PathLike,
+    *,
+    input_kind: str,
+    output_dir: PathLike,
+    output_prefix: Optional[str],
+    twopac_binary: PathLike,
+    target_dim: int,
+    save_injective: bool,
+    samples: Optional[int],
+    chunkdim: Optional[int],
+    chain_chunk: bool,
+    flip_grading: bool,
+    sfd: Optional[str],
+    truncate: Optional[float],
+    timeout: Optional[float],
+    verbose: bool,
+    keep_zero_extended_resolution: bool,
+    save_json: bool,
+    smart_cone: int,
+    smart_cone_first_parameter: int,
+    smart_algorithm: str,
+    keep_smart_input: bool,
+) -> FiniteGridConeResult:
+    """Run 2pac's smart double cone backend and restrict back to the grid."""
+    source_path = _require_existing_file(input_path)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = output_prefix or source_path.stem
+    binary = _resolve_executable(twopac_binary)
+    commands: list[tuple[str, ...]] = []
+
+    if input_kind == "scc2020":
+        source_complex_path = source_path
+    else:
+        source_complex_path = out_dir / f"{prefix}.materialized_complex.txt"
+        command = _twopac_save_complex_command(
+            binary=binary,
+            input_path=source_path,
+            input_kind=input_kind,
+            output_path=source_complex_path,
+            maxdim=target_dim + 1,
+            samples=samples,
+            flip_grading=flip_grading,
+            sfd=sfd,
+            truncate=truncate,
+        )
+        _run_command(command, timeout=timeout, verbose=verbose)
+        commands.append(tuple(command))
+
+    smart_result = run_twopac_smart_double_cone_workflow(
+        source_complex_path,
+        input_kind="scc2020",
+        output_dir=out_dir,
+        output_prefix=prefix,
+        twopac_binary=binary,
+        target_dim=target_dim,
+        cone=smart_cone,
+        cone_first_parameter=smart_cone_first_parameter,
+        algorithm=smart_algorithm,
+        samples=samples,
+        chunkdim=chunkdim,
+        chain_chunk=chain_chunk,
+        flip_grading=False,
+        sfd=None,
+        truncate=None,
+        timeout=timeout,
+        verbose=verbose,
+        save_plan_json=save_json,
+        keep_compressed_input=keep_smart_input,
+    )
+    commands.append(smart_result.command)
+
+    zero_extended_resolution = read_scc2020_chain_complex(smart_result.output_resolution_path)
+    saved_zero_extended_resolution_path: Optional[Path] = smart_result.output_resolution_path
+    if not keep_zero_extended_resolution:
+        smart_result.output_resolution_path.unlink(missing_ok=True)
+        saved_zero_extended_resolution_path = None
+
+    projective = restrict_projective_resolution_to_grid(
+        zero_extended_resolution,
+        smart_result.compression,
+    )
+    projective_json_path = None
+    projective_txt_path = out_dir / f"{prefix}.smart_double_cone.finite_grid.projective_resolution.txt"
+    if save_json:
+        projective_json_path = out_dir / f"{prefix}.smart_double_cone.finite_grid.projective_resolution.json"
+        write_projective_resolution_json(projective, smart_result.compression, projective_json_path)
+    write_projective_resolution_text(projective, smart_result.compression, projective_txt_path)
+
+    injective = None
+    injective_json_path = None
+    injective_txt_path = None
+    if save_injective:
+        injective = finite_grid_injective_from_free_resolution(
+            zero_extended_resolution,
+            smart_result.compression,
+        )
+        injective_txt_path = out_dir / f"{prefix}.smart_double_cone.finite_grid.injective_coresolution.txt"
+        if save_json:
+            injective_json_path = out_dir / f"{prefix}.smart_double_cone.finite_grid.injective_coresolution.json"
+            write_injective_coresolution_json(
+                injective,
+                smart_result.compression,
+                injective_json_path,
+            )
+        write_injective_coresolution_text(injective, smart_result.compression, injective_txt_path)
+
+    return FiniteGridConeResult(
+        input_path=source_path,
+        input_kind=input_kind,
+        target_dim=target_dim,
+        compression=smart_result.compression,
+        coned_complex_path=smart_result.compressed_input_path,
+        zero_extended_resolution_path=saved_zero_extended_resolution_path,
+        metadata_path=smart_result.plan_path,
+        projective_json_path=projective_json_path,
+        projective_txt_path=projective_txt_path,
+        injective_json_path=injective_json_path,
+        injective_txt_path=injective_txt_path,
+        projective_resolution=projective,
+        injective_coresolution=injective,
+        commands=tuple(commands),
+        cone_backend="smart",
+        smart_plan_path=smart_result.plan_path,
+        compressed_input_path=smart_result.compressed_input_path,
     )
 
 
@@ -489,6 +808,478 @@ def finite_boundary_cone(
     return coned
 
 
+def compute_smart_cone_plan(
+    complex_: MaterializedChainComplex,
+    compression: GridCompression,
+    *,
+    target_dim: int,
+) -> SmartConePlan:
+    """
+    Compute right/top one-parameter boundary persistence data.
+
+    ``complex_`` should already be compressed to integer grid coordinates using
+    ``compression``.  The right boundary forgets the x-coordinate and filters by
+    y.  The top boundary forgets the y-coordinate and filters by x.
+    """
+    right = compute_boundary_persistence_basis(
+        complex_,
+        axis="right",
+        max_homology_dim=target_dim,
+    )
+    top = compute_boundary_persistence_basis(
+        complex_,
+        axis="top",
+        max_homology_dim=target_dim,
+    )
+    return SmartConePlan(
+        target_dim=target_dim,
+        compression=compression,
+        original_term_sizes=tuple(len(term) for term in complex_.term_grades),
+        full_cone_term_sizes=_full_cone_term_sizes(complex_, target_dim),
+        right_boundary_basis=right,
+        top_boundary_basis=top,
+    )
+
+
+def write_smart_cone_plan_json(plan: SmartConePlan, path: PathLike) -> Path:
+    """Write a diagnostic smart-cone plan as JSON."""
+    return _write_json(path, plan.to_dict())
+
+
+def compute_boundary_persistence_basis(
+    complex_: MaterializedChainComplex,
+    *,
+    axis: str,
+    max_homology_dim: int,
+) -> BoundaryPersistenceBasis:
+    """
+    Compute one-parameter persistent homology representatives on a grid edge.
+
+    ``axis="right"`` means we are preparing the artificial x-boundary, so the
+    one-parameter filtration coordinate is y.  ``axis="top"`` means the
+    artificial y-boundary, so the filtration coordinate is x.
+
+    Representatives are returned as tuples of original basis indices in
+    ``C_homology_dim`` over GF(2).  The reducer keeps the standard persistence
+    change-of-basis columns, so an essential class representative is a concrete
+    cycle in the input chain complex.
+    """
+    if axis not in {"right", "top"}:
+        raise ValueError("axis must be 'right' or 'top'.")
+    if max_homology_dim < 0:
+        raise ValueError("max_homology_dim must be nonnegative.")
+
+    filtration_coordinate = 1 if axis == "right" else 0
+    orders = _one_parameter_orders(complex_, filtration_coordinate)
+    old_to_new = [
+        {old_index: new_index for new_index, old_index in enumerate(order)}
+        for order in orders
+    ]
+
+    reductions: dict[int, _ReducedBoundary] = {}
+    max_reduce_dim = min(complex_.max_dim, max_homology_dim + 1)
+    for dim in range(max_reduce_dim + 1):
+        reductions[dim] = _reduce_gf2_columns(
+            _ordered_boundary_columns(complex_, dim, orders, old_to_new)
+        )
+
+    classes_by_dim: list[tuple[BoundaryPersistenceClass, ...]] = []
+    for homology_dim in range(max_homology_dim + 1):
+        if homology_dim > complex_.max_dim:
+            classes_by_dim.append(tuple())
+            continue
+        current = reductions.get(homology_dim)
+        if current is None:
+            classes_by_dim.append(tuple())
+            continue
+        next_reduction = reductions.get(homology_dim + 1)
+        birth_to_death = {} if next_reduction is None else dict(next_reduction.pivot_to_column)
+
+        dim_classes: list[BoundaryPersistenceClass] = []
+        for birth_position, reduced_column in enumerate(current.reduced_columns):
+            if reduced_column:
+                continue
+            representative_positions = current.transform_columns[birth_position]
+            representative = tuple(
+                sorted(orders[homology_dim][position] for position in representative_positions)
+            )
+            if not representative:
+                continue
+            birth_cell = orders[homology_dim][birth_position]
+            birth_value = _representative_filtration_value(
+                complex_,
+                homology_dim,
+                representative,
+                filtration_coordinate,
+            )
+            death_position = birth_to_death.get(birth_position)
+            if death_position is None or homology_dim + 1 > complex_.max_dim:
+                death_cell = None
+                death_value = None
+            else:
+                death_cell = orders[homology_dim + 1][death_position]
+                death_value = complex_.term_grades[homology_dim + 1][death_cell][filtration_coordinate]
+            dim_classes.append(
+                BoundaryPersistenceClass(
+                    axis=axis,
+                    homology_dim=homology_dim,
+                    birth_value=birth_value,
+                    death_value=death_value,
+                    birth_cell=birth_cell,
+                    death_cell=death_cell,
+                    representative=representative,
+                )
+            )
+        dim_classes.sort(
+            key=lambda item: (
+                float(item.birth_value),
+                math.inf if item.death_value is None else float(item.death_value),
+                len(item.representative),
+                item.birth_cell,
+            )
+        )
+        classes_by_dim.append(tuple(dim_classes))
+
+    return BoundaryPersistenceBasis(
+        axis=axis,
+        filtration_coordinate=filtration_coordinate,
+        classes_by_dim=tuple(classes_by_dim),
+    )
+
+
+def experimental_homology_basis_boundary_cone(
+    complex_: MaterializedChainComplex,
+    compression: GridCompression,
+    *,
+    target_dim: int,
+    include_finite_intervals: bool = True,
+) -> MaterializedChainComplex:
+    """
+    Build an experimental boundary cone from right/top persistence classes.
+
+    This adds one algebraic cone generator for each finite and essential
+    boundary persistence class by default.  The output is a valid filtered chain
+    complex, but it remains a diagnostic Python model: for a faithful smart
+    double cone use ``run_twopac_smart_double_cone_workflow``, which applies
+    2pac's HBasisCone in both directions inside one transformation.
+    """
+    max_coned_dim = target_dim + 1
+    term_grades: list[list[Grade]] = [
+        list(complex_.term_grades[dim]) if dim <= complex_.max_dim else []
+        for dim in range(max_coned_dim + 1)
+    ]
+    boundary_columns: list[Optional[list[tuple[int, ...]]]] = [None]
+    for dim in range(1, max_coned_dim + 1):
+        boundary_columns.append([tuple(column) for column in _boundary_columns(complex_, dim)])
+
+    for basis in (
+        compute_boundary_persistence_basis(complex_, axis="right", max_homology_dim=target_dim),
+        compute_boundary_persistence_basis(complex_, axis="top", max_homology_dim=target_dim),
+    ):
+        for homology_dim, dim_classes in enumerate(basis.classes_by_dim):
+            target_chain_dim = homology_dim + 1
+            if target_chain_dim > max_coned_dim:
+                continue
+            assert boundary_columns[target_chain_dim] is not None
+            for item in dim_classes:
+                if item.death_value is not None and not include_finite_intervals:
+                    continue
+                grade = _smart_cone_grade(item, compression)
+                if not all(_grade_leq(complex_.term_grades[homology_dim][row], grade) for row in item.representative):
+                    raise ValueError(
+                        f"Representative for {item.axis} H{homology_dim} is not grade-compatible with {grade}."
+                    )
+                term_grades[target_chain_dim].append(grade)
+                boundary_columns[target_chain_dim].append(tuple(item.representative))
+
+    boundaries: list[Optional[ChainMatrix]] = [None] * (max_coned_dim + 1)
+    for dim in range(1, max_coned_dim + 1):
+        columns = boundary_columns[dim]
+        if columns is None:
+            continue
+        boundaries[dim] = ChainMatrix(
+            row_grades=tuple(term_grades[dim - 1]),
+            column_grades=tuple(term_grades[dim]),
+            columns=tuple(columns),
+        )
+    coned = MaterializedChainComplex(
+        term_grades=tuple(tuple(term) for term in term_grades),
+        boundaries=tuple(boundaries),
+        field=complex_.field,
+    )
+    validate_chain_complex(coned)
+    return coned
+
+
+def run_experimental_smart_cone_workflow(
+    input_path: PathLike,
+    *,
+    input_kind: str = "scc2020",
+    output_dir: PathLike = "outputs/resolution_computation",
+    output_prefix: Optional[str] = None,
+    twopac_binary: PathLike = "2pac",
+    target_dim: int = 1,
+    save_injective: bool = True,
+    samples: Optional[int] = None,
+    chunkdim: Optional[int] = None,
+    chain_chunk: bool = False,
+    flip_grading: bool = False,
+    sfd: Optional[str] = None,
+    truncate: Optional[float] = None,
+    timeout: Optional[float] = None,
+    verbose: bool = False,
+    keep_zero_extended_resolution: bool = False,
+    save_json: bool = True,
+    include_finite_intervals: bool = True,
+) -> FiniteGridConeResult:
+    """
+    Run 2pac on the experimental homology-basis smart cone.
+
+    This mirrors ``run_finite_grid_cone_workflow`` but writes
+    ``*.experimental_smart_coned_complex.txt`` and a smart-cone plan JSON.
+    It should be used for validation/benchmarking before replacing the full
+    finite-boundary cone.
+    """
+    source_path = _require_existing_file(input_path)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = output_prefix or source_path.stem
+
+    binary = _resolve_executable(twopac_binary)
+    commands: list[tuple[str, ...]] = []
+
+    if input_kind == "scc2020":
+        source_complex_path = source_path
+    else:
+        source_complex_path = out_dir / f"{prefix}.materialized_complex.txt"
+        command = _twopac_save_complex_command(
+            binary=binary,
+            input_path=source_path,
+            input_kind=input_kind,
+            output_path=source_complex_path,
+            maxdim=target_dim + 1,
+            samples=samples,
+            flip_grading=flip_grading,
+            sfd=sfd,
+            truncate=truncate,
+        )
+        _run_command(command, timeout=timeout, verbose=verbose)
+        commands.append(tuple(command))
+
+    chain_complex = read_scc2020_chain_complex(source_complex_path)
+    compression = compute_grid_compression(chain_complex)
+    compressed = compress_chain_complex(chain_complex, compression)
+    plan = compute_smart_cone_plan(compressed, compression, target_dim=target_dim)
+    coned = experimental_homology_basis_boundary_cone(
+        compressed,
+        compression,
+        target_dim=target_dim,
+        include_finite_intervals=include_finite_intervals,
+    )
+
+    coned_complex_path = out_dir / f"{prefix}.experimental_smart_coned_complex.txt"
+    write_scc2020_chain_complex(
+        coned,
+        coned_complex_path,
+        comments=(
+            "experimental_smart_finite_grid_coned_chain_complex",
+            "not_production_ready: corner correction is not fully validated",
+            f"include_finite_intervals: {str(include_finite_intervals).lower()}",
+            f"original_grid_upper: {compression.n} {compression.m}",
+            f"coned_grid_upper: {compression.n + 1} {compression.m + 1}",
+        ),
+    )
+
+    metadata_path = None
+    if save_json:
+        metadata_path = out_dir / f"{prefix}.experimental_smart_cone_plan.json"
+        write_smart_cone_plan_json(plan, metadata_path)
+
+    zero_extended_resolution_path = (
+        out_dir / f"{prefix}.experimental_smart_zero_extended_free_resolution.txt"
+    )
+    resolution_command = [
+        binary,
+        "-f",
+        str(coned_complex_path),
+        "--scc-input",
+        "--nohomology",
+        "--dim",
+        str(target_dim),
+        "--save-resolution-scc",
+        str(zero_extended_resolution_path),
+    ]
+    if chunkdim is not None:
+        resolution_command.extend(["--chunkdim", str(chunkdim)])
+    if chain_chunk:
+        resolution_command.append("--chainchunk")
+    _run_command(resolution_command, timeout=timeout, verbose=verbose)
+    commands.append(tuple(resolution_command))
+
+    zero_extended_resolution = read_scc2020_chain_complex(zero_extended_resolution_path)
+    saved_zero_extended_resolution_path: Optional[Path] = zero_extended_resolution_path
+    if not keep_zero_extended_resolution:
+        zero_extended_resolution_path.unlink(missing_ok=True)
+        saved_zero_extended_resolution_path = None
+
+    projective = restrict_projective_resolution_to_grid(zero_extended_resolution, compression)
+    projective_json_path = None
+    projective_txt_path = out_dir / f"{prefix}.experimental_smart.finite_grid.projective_resolution.txt"
+    if save_json:
+        projective_json_path = out_dir / f"{prefix}.experimental_smart.finite_grid.projective_resolution.json"
+        write_projective_resolution_json(projective, compression, projective_json_path)
+    write_projective_resolution_text(projective, compression, projective_txt_path)
+
+    injective = None
+    injective_json_path = None
+    injective_txt_path = None
+    if save_injective:
+        injective = finite_grid_injective_from_free_resolution(zero_extended_resolution, compression)
+        injective_txt_path = out_dir / f"{prefix}.experimental_smart.finite_grid.injective_coresolution.txt"
+        if save_json:
+            injective_json_path = out_dir / f"{prefix}.experimental_smart.finite_grid.injective_coresolution.json"
+            write_injective_coresolution_json(injective, compression, injective_json_path)
+        write_injective_coresolution_text(injective, compression, injective_txt_path)
+
+    return FiniteGridConeResult(
+        input_path=source_path,
+        input_kind=input_kind,
+        target_dim=target_dim,
+        compression=compression,
+        coned_complex_path=coned_complex_path,
+        zero_extended_resolution_path=saved_zero_extended_resolution_path,
+        metadata_path=metadata_path,
+        projective_json_path=projective_json_path,
+        projective_txt_path=projective_txt_path,
+        injective_json_path=injective_json_path,
+        injective_txt_path=injective_txt_path,
+        projective_resolution=projective,
+        injective_coresolution=injective,
+        commands=tuple(commands),
+    )
+
+
+def run_twopac_smart_double_cone_workflow(
+    input_path: PathLike,
+    *,
+    input_kind: str = "scc2020",
+    output_dir: PathLike = "outputs/resolution_computation",
+    output_prefix: Optional[str] = None,
+    twopac_binary: PathLike = "2pac",
+    target_dim: int = 1,
+    cone: int = 2,
+    cone_first_parameter: int = 2,
+    algorithm: str = "homology",
+    samples: Optional[int] = None,
+    chunkdim: Optional[int] = None,
+    chain_chunk: bool = False,
+    flip_grading: bool = False,
+    sfd: Optional[str] = None,
+    truncate: Optional[float] = None,
+    timeout: Optional[float] = None,
+    verbose: bool = False,
+    save_plan_json: bool = True,
+    keep_compressed_input: bool = True,
+) -> TwopacSmartDoubleConeResult:
+    """
+    Use 2pac's internal smart coning in both grid directions.
+
+    This is the practical implementation of the two smart-cone steps:
+
+    1. ``--cone 2`` and ``--Cone 2`` call 2pac's ``HBasisCone``.  That code
+       computes one-parameter persistence pairs, cones off finite intervals,
+       and cones off essential classes.
+    2. Applying the two internal cones in one 2pac run makes the second coning
+       see the first coned complex, which provides the analogue of the corner
+       compatibility that the full finite-boundary cone encodes with
+       ``C_{q-2}^{xy}``.
+
+    The output is a 2pac free-resolution SCC file for the smart double-coned
+    integer-grid complex.  This workflow is intended for experiments against
+    the full finite-boundary cone; it does not overwrite production outputs.
+    """
+    source_path = _require_existing_file(input_path)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = output_prefix or source_path.stem
+    binary = _resolve_executable(twopac_binary)
+
+    if input_kind != "scc2020":
+        raise ValueError("The smart double-cone workflow currently expects complete scc2020 input.")
+
+    chain_complex = read_scc2020_chain_complex(source_path)
+    compression = compute_grid_compression(chain_complex)
+    compressed = compress_chain_complex(chain_complex, compression)
+    plan = compute_smart_cone_plan(compressed, compression, target_dim=target_dim)
+
+    compressed_input_path = out_dir / f"{prefix}.smart_double_cone.integer_grid_input.scc2020.txt"
+    write_scc2020_chain_complex(
+        compressed,
+        compressed_input_path,
+        comments=(
+            "smart_double_cone_integer_grid_input",
+            f"original_grid_upper: {compression.n} {compression.m}",
+            "2pac will apply --Cone/--cone to this compressed complex",
+        ),
+    )
+
+    plan_path = None
+    if save_plan_json:
+        plan_path = out_dir / f"{prefix}.smart_double_cone.plan.json"
+        write_smart_cone_plan_json(plan, plan_path)
+
+    output_resolution_path = out_dir / f"{prefix}.smart_double_cone_at_infinity.free_resolution.scc2020.txt"
+    command = [
+        binary,
+        "-f",
+        str(compressed_input_path),
+        "--scc-input",
+        "--dim",
+        str(target_dim),
+        "--save-resolution-scc",
+        str(output_resolution_path),
+        "--cone",
+        str(cone),
+        "--Cone",
+        str(cone_first_parameter),
+    ]
+    if algorithm == "homology":
+        command.append("--nocohomology")
+    elif algorithm == "cohomology":
+        command.append("--nohomology")
+    elif algorithm != "both":
+        raise ValueError("algorithm must be 'homology', 'cohomology', or 'both'.")
+    if samples is not None:
+        command.extend(["--samples", str(samples)])
+    if chunkdim is not None:
+        command.extend(["--chunkdim", str(chunkdim)])
+    if chain_chunk:
+        command.append("--chainchunk")
+    if flip_grading:
+        command.append("--flip-grading")
+    if sfd is not None:
+        command.extend(["--sfd", sfd])
+    if truncate is not None:
+        command.extend(["--truncate", str(truncate)])
+
+    _run_command(command, timeout=timeout, verbose=verbose)
+    if not keep_compressed_input:
+        compressed_input_path.unlink(missing_ok=True)
+
+    return TwopacSmartDoubleConeResult(
+        input_path=source_path,
+        compressed_input_path=compressed_input_path,
+        output_resolution_path=output_resolution_path,
+        plan_path=plan_path,
+        target_dim=target_dim,
+        cone=cone,
+        cone_first_parameter=cone_first_parameter,
+        command=tuple(command),
+        compression=compression,
+        plan=plan,
+    )
+
+
 def restrict_projective_resolution_to_grid(
     resolution: MaterializedChainComplex,
     compression: GridCompression,
@@ -532,7 +1323,10 @@ def finite_grid_injective_from_free_resolution(
     """Read the finite-grid injective coresolution from a full free resolution."""
     n = resolution.max_dim
     shifted_terms = tuple(
-        tuple(_shift_grade(grade, epsilon) for grade in resolution.term_grades[n - q])
+        tuple(
+            _shift_grade(_finiteize_infinity_grade_for_grid(grade, compression), epsilon)
+            for grade in resolution.term_grades[n - q]
+        )
         for q in range(n + 1)
     )
     keep = tuple(
@@ -845,8 +1639,10 @@ def _parse_scc2020_grade(tokens: Sequence[str], reverse_coordinates: Sequence[in
 
 def _parse_coordinate(token: str) -> int | float:
     lowered = token.lower()
-    if lowered in {"inf", "+inf", "infinity", "+infinity", "-inf", "-infinity"}:
-        raise ValueError(f"Finite-grid compression does not accept infinite coordinate {token!r}.")
+    if lowered in {"inf", "+inf", "infinity", "+infinity"}:
+        return math.inf
+    if lowered in {"-inf", "-infinity"}:
+        return -math.inf
     try:
         return int(token)
     except ValueError:
@@ -925,6 +1721,120 @@ def _build_coned_boundary_columns(
     if len(columns) != expected_cols:
         raise AssertionError(f"Expected {expected_cols} columns in d_hat_{q}, got {len(columns)}.")
     return tuple(columns)
+
+
+def _one_parameter_orders(
+    complex_: MaterializedChainComplex,
+    filtration_coordinate: int,
+) -> list[tuple[int, ...]]:
+    other_coordinate = 1 - filtration_coordinate
+    orders: list[tuple[int, ...]] = []
+    for term in complex_.term_grades:
+        orders.append(
+            tuple(
+                sorted(
+                    range(len(term)),
+                    key=lambda index, term=term: (
+                        float(term[index][filtration_coordinate]),
+                        float(term[index][other_coordinate]),
+                        index,
+                    ),
+                )
+            )
+        )
+    return orders
+
+
+def _ordered_boundary_columns(
+    complex_: MaterializedChainComplex,
+    dim: int,
+    orders: Sequence[Sequence[int]],
+    old_to_new: Sequence[dict[int, int]],
+) -> tuple[frozenset[int], ...]:
+    if dim < 0 or dim > complex_.max_dim:
+        return tuple()
+    if dim == 0:
+        return tuple(frozenset() for _ in orders[0])
+
+    raw_columns = _boundary_columns(complex_, dim)
+    row_map = old_to_new[dim - 1]
+    columns: list[frozenset[int]] = []
+    for old_column in orders[dim]:
+        columns.append(frozenset(row_map[row] for row in raw_columns[old_column]))
+    return tuple(columns)
+
+
+def _reduce_gf2_columns(columns: Sequence[frozenset[int]]) -> _ReducedBoundary:
+    reduced_columns: list[frozenset[int]] = []
+    transform_columns: list[frozenset[int]] = []
+    pivot_to_column: dict[int, int] = {}
+
+    for column_index, input_column in enumerate(columns):
+        column = input_column
+        transform = frozenset((column_index,))
+        while column:
+            pivot = max(column)
+            reducer = pivot_to_column.get(pivot)
+            if reducer is None:
+                break
+            column = _xor_frozenset(column, reduced_columns[reducer])
+            transform = _xor_frozenset(transform, transform_columns[reducer])
+        if column:
+            pivot_to_column[max(column)] = column_index
+        reduced_columns.append(column)
+        transform_columns.append(transform)
+
+    return _ReducedBoundary(
+        reduced_columns=tuple(reduced_columns),
+        transform_columns=tuple(transform_columns),
+        pivot_to_column=pivot_to_column,
+    )
+
+
+def _xor_frozenset(left: frozenset[int], right: frozenset[int]) -> frozenset[int]:
+    if len(left) < len(right):
+        out = set(right)
+        for item in left:
+            if item in out:
+                out.remove(item)
+            else:
+                out.add(item)
+    else:
+        out = set(left)
+        for item in right:
+            if item in out:
+                out.remove(item)
+            else:
+                out.add(item)
+    return frozenset(out)
+
+
+def _representative_filtration_value(
+    complex_: MaterializedChainComplex,
+    homology_dim: int,
+    representative: Sequence[int],
+    filtration_coordinate: int,
+) -> int | float:
+    return max(
+        complex_.term_grades[homology_dim][index][filtration_coordinate]
+        for index in representative
+    )
+
+
+def _smart_cone_grade(item: BoundaryPersistenceClass, compression: GridCompression) -> Grade:
+    if item.axis == "right":
+        return (compression.n + 1, item.birth_value)
+    if item.axis == "top":
+        return (item.birth_value, compression.m + 1)
+    raise ValueError(f"Unknown boundary axis: {item.axis!r}")
+
+
+def _full_cone_term_sizes(complex_: MaterializedChainComplex, target_dim: int) -> tuple[int, ...]:
+    max_coned_dim = target_dim + 1
+    return tuple(
+        _term_size(complex_, q) + 2 * _term_size(complex_, q - 1) + _term_size(complex_, q - 2)
+        for q in range(max_coned_dim + 1)
+    )
 
 
 def _term_size(complex_: MaterializedChainComplex, dim: int) -> int:
@@ -1034,6 +1944,20 @@ def _grade_in_grid(grade: Grade, compression: GridCompression) -> bool:
 
 def _shift_grade(grade: Grade, epsilon: Grade) -> Grade:
     return (_normalize_number(grade[0] - epsilon[0]), _normalize_number(grade[1] - epsilon[1]))
+
+
+def _finiteize_infinity_grade_for_grid(grade: Grade, compression: GridCompression) -> Grade:
+    """Interpret cone-at-infinity grades as the finite grid's outer boundary."""
+    x, y = grade
+    if isinstance(x, (int, float)) and math.isinf(float(x)):
+        if x < 0:
+            raise ValueError(f"Unexpected negative infinity in grade {grade}.")
+        x = compression.n + 1
+    if isinstance(y, (int, float)) and math.isinf(float(y)):
+        if y < 0:
+            raise ValueError(f"Unexpected negative infinity in grade {grade}.")
+        y = compression.m + 1
+    return (_normalize_number(x), _normalize_number(y))
 
 
 def _require_finite_grade(grade: Grade) -> None:

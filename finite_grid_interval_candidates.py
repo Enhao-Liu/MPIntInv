@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Optional, Sequence
+from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from intappx import (
     get_prop_src_snk_Rfree,
@@ -35,6 +35,16 @@ class CandidateParseError(ValueError):
 
 class CandidateGenerationLimitError(RuntimeError):
     """Raised when candidate generation exceeds an explicit safety limit."""
+
+
+@dataclass
+class CandidateGenerationStats:
+    """Mutable counters populated by the lazy candidate generator."""
+
+    sink_antichains_visited: int = 0
+    conditioned_source_antichains_visited: int = 0
+    generated_count: int = 0
+    retained_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -95,6 +105,52 @@ class ResolutionSupportData:
 
 
 @dataclass(frozen=True)
+class _CompactColumnRanges(Sequence[Optional[tuple[int, int]]]):
+    """Piecewise-constant column ranges with the standard sequence interface."""
+
+    segments: tuple[tuple[int, int, Optional[tuple[int, int]]], ...]
+    width: int
+
+    def __post_init__(self) -> None:
+        if self.width < 0:
+            raise ValueError("Column-range width must be nonnegative.")
+        expected_start = 0
+        for start, end, _value in self.segments:
+            if start != expected_start or end <= start or end > self.width:
+                raise ValueError("Compact column-range segments must partition the full width.")
+            expected_start = end
+        if expected_start != self.width:
+            raise ValueError("Compact column-range segments must cover the full width.")
+
+    def __len__(self) -> int:
+        return self.width
+
+    def __iter__(self) -> Iterator[Optional[tuple[int, int]]]:
+        for start, end, value in self.segments:
+            for _x_coord in range(start, end):
+                yield value
+
+    def __getitem__(
+        self,
+        index: int | slice,
+    ) -> Optional[tuple[int, int]] | tuple[Optional[tuple[int, int]], ...]:
+        if isinstance(index, slice):
+            return tuple(self[x_coord] for x_coord in range(*index.indices(self.width)))
+        normalized_index = int(index)
+        if normalized_index < 0:
+            normalized_index += self.width
+        if normalized_index < 0 or normalized_index >= self.width:
+            raise IndexError("column range index out of range")
+        for start, end, value in self.segments:
+            if start <= normalized_index < end:
+                return value
+        raise IndexError("column range index out of range")
+
+    def materialize(self) -> tuple[Optional[tuple[int, int]], ...]:
+        return tuple(self)
+
+
+@dataclass(frozen=True)
 class IntervalCandidate:
     """A candidate interval with cached criterion data."""
 
@@ -105,7 +161,7 @@ class IntervalCandidate:
     src_uuset: tuple[GridPoint, ...]
     snk_1_circ: tuple[GridPoint, ...]
     snk_ddset: tuple[GridPoint, ...]
-    column_ranges: tuple[Optional[tuple[int, int]], ...]
+    column_ranges: Sequence[Optional[tuple[int, int]]]
     points: Optional[tuple[GridPoint, ...]] = None
 
     @property
@@ -352,6 +408,48 @@ class _ColumnRangeSummary:
     sources: tuple[GridPoint, ...]
     sinks: tuple[GridPoint, ...]
     connected: bool
+
+
+@dataclass(frozen=True)
+class _CompactColumnRangeSummary:
+    segments: tuple[tuple[int, int, Optional[tuple[int, int]]], ...]
+    sources: tuple[GridPoint, ...]
+    sinks: tuple[GridPoint, ...]
+    connected: bool
+    width: int
+
+    def compact_ranges(self) -> _CompactColumnRanges:
+        return _CompactColumnRanges(self.segments, self.width)
+
+    def materialize(self) -> tuple[Optional[tuple[int, int]], ...]:
+        ranges: list[Optional[tuple[int, int]]] = []
+        for start, end, value in self.segments:
+            ranges.extend([value] * (end - start))
+        if len(ranges) != self.width:
+            raise ValueError("Compact column-range segments do not cover the full width.")
+        return tuple(ranges)
+
+
+@dataclass(frozen=True)
+class _AntichainDag:
+    points: tuple[GridPoint, ...]
+    successors: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True)
+class _ConditionedIntervalSearchContext:
+    bounds: GridBounds
+    support_data: ResolutionSupportData
+    criterion: str
+    source_dag: _AntichainDag
+    sink_dag: _AntichainDag
+    source_predecessors_by_sink: tuple[tuple[int, ...], ...]
+    potentially_covered_sinks: frozenset[int]
+    socle_supports: Optional[dict[int, set[GridPoint]]]
+    socle_r: Optional[int]
+    radical_supports: Optional[dict[int, set[GridPoint]]]
+    radical_r: Optional[int]
+    has_layer_filters: bool
 
 
 @dataclass(frozen=True)
@@ -990,6 +1088,47 @@ def enumerate_rectangular_intervals(bounds: GridBounds) -> list[IntervalCandidat
     return candidates
 
 
+def iter_intervals_from_supports(
+    bounds: GridBounds,
+    support_data: ResolutionSupportData,
+    *,
+    criterion: str = "crt1_2d",
+    max_antichains: Optional[int] = 200000,
+    max_candidates: Optional[int] = 200000,
+    socle_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
+    socle_filter_r: Optional[int] = None,
+    radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
+    radical_filter_r: Optional[int] = None,
+    stats: Optional[CandidateGenerationStats] = None,
+    progress_callback: Optional[Callable[[CandidateGenerationStats], None]] = None,
+    progress_every: int = 100000,
+) -> Iterator[IntervalCandidate]:
+    """Yield exact candidates without materializing either antichain family.
+
+    Sink antichains are traversed lazily.  For each fixed sink antichain, the
+    possible source support is restricted by comparability and by the source
+    point's required socle layer before source antichains are traversed.  The
+    returned family is the same family selected by the exhaustive Cartesian
+    search, but the search does not construct its global source-by-sink product.
+    """
+
+    generation_stats = stats if stats is not None else CandidateGenerationStats()
+    yield from _iter_intervals_from_supports_conditioned(
+        bounds,
+        support_data,
+        criterion=criterion,
+        max_antichains=max_antichains,
+        max_candidates=max_candidates,
+        socle_layer_supports=socle_layer_supports,
+        socle_filter_r=socle_filter_r,
+        radical_layer_supports=radical_layer_supports,
+        radical_filter_r=radical_filter_r,
+        stats=generation_stats,
+        progress_callback=progress_callback,
+        progress_every=progress_every,
+    )
+
+
 def enumerate_intervals_from_supports(
     bounds: GridBounds,
     support_data: ResolutionSupportData,
@@ -1599,6 +1738,502 @@ def _write_rank_filtered_submodule_intervals_from_body(
     body_path.unlink(missing_ok=True)
 
 
+def _prepare_conditioned_interval_search(
+    bounds: GridBounds,
+    support_data: ResolutionSupportData,
+    *,
+    criterion: str,
+    socle_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
+    socle_filter_r: Optional[int],
+    radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
+    radical_filter_r: Optional[int],
+) -> _ConditionedIntervalSearchContext:
+    if bounds != support_data.bounds:
+        raise ValueError(f"bounds {bounds} do not match support data bounds {support_data.bounds}.")
+    if criterion not in {"crt0", "crt1", "crt1_2d"}:
+        raise ValueError(f"Unknown criterion: {criterion!r}.")
+
+    normalized_socle_supports, effective_socle_r = _normalize_optional_socle_filter(
+        socle_layer_supports,
+        socle_filter_r,
+    )
+    normalized_radical_supports, effective_radical_r = _normalize_optional_radical_filter(
+        radical_layer_supports,
+        radical_filter_r,
+    )
+    has_layer_filters = (
+        normalized_socle_supports is not None and effective_socle_r is not None
+    ) or (
+        normalized_radical_supports is not None and effective_radical_r is not None
+    )
+
+    use_adjacent_criterion = criterion in {"crt1", "crt1_2d"}
+    source_dag = _build_source_antichain_dag(
+        support_data.top_p0_support,
+        support_data.top_p1_support if use_adjacent_criterion else None,
+    )
+    sink_dag = _build_sink_antichain_dag(
+        support_data.soc_q0_support,
+        support_data.soc_q1_support if use_adjacent_criterion else None,
+    )
+    source_predecessors_by_sink = tuple(
+        tuple(
+            source_index
+            for source_index, source in enumerate(source_dag.points)
+            if _leq(source, sink)
+        )
+        for sink in sink_dag.points
+    )
+    potentially_covered_sinks = frozenset(
+        sink_index
+        for sink_index, predecessors in enumerate(source_predecessors_by_sink)
+        if predecessors
+    )
+    return _ConditionedIntervalSearchContext(
+        bounds=bounds,
+        support_data=support_data,
+        criterion=criterion,
+        source_dag=source_dag,
+        sink_dag=sink_dag,
+        source_predecessors_by_sink=source_predecessors_by_sink,
+        potentially_covered_sinks=potentially_covered_sinks,
+        socle_supports=normalized_socle_supports,
+        socle_r=effective_socle_r,
+        radical_supports=normalized_radical_supports,
+        radical_r=effective_radical_r,
+        has_layer_filters=has_layer_filters,
+    )
+
+
+def _iter_conditioned_sink_antichains(
+    context: _ConditionedIntervalSearchContext,
+) -> Iterator[tuple[int, ...]]:
+    yield from _iter_antichain_index_paths(
+        context.sink_dag,
+        context.potentially_covered_sinks,
+    )
+
+
+def _iter_intervals_for_sink_antichain(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+    *,
+    max_antichains: Optional[int],
+    max_candidates: Optional[int],
+    stats: CandidateGenerationStats,
+    progress_callback: Optional[Callable[[CandidateGenerationStats], None]] = None,
+    progress_every: int = 100000,
+) -> Iterator[IntervalCandidate]:
+    sinks = tuple(context.sink_dag.points[index] for index in sink_indices)
+    full_sink_mask = (1 << len(sinks)) - 1
+    raw_source_coverage: dict[int, int] = {}
+    for sink_offset, sink_index in enumerate(sink_indices):
+        sink_bit = 1 << sink_offset
+        for source_index in context.source_predecessors_by_sink[sink_index]:
+            raw_source_coverage[source_index] = raw_source_coverage.get(source_index, 0) | sink_bit
+
+    source_coverage: dict[int, int] = {}
+    active_source_indices = set()
+    all_coverage = 0
+    for source_index, coverage in raw_source_coverage.items():
+        source = context.source_dag.points[source_index]
+        if not _source_point_passes_socle_filter(
+            source,
+            sinks,
+            context.socle_supports,
+            context.socle_r,
+        ):
+            continue
+        active_source_indices.add(source_index)
+        source_coverage[source_index] = coverage
+        all_coverage |= coverage
+
+    if all_coverage != full_sink_mask:
+        return
+
+    source_antichains_for_sinks = 0
+    for source_indices, coverage in _iter_antichain_paths_with_coverage(
+        context.source_dag,
+        frozenset(active_source_indices),
+        source_coverage,
+        full_sink_mask,
+    ):
+        source_antichains_for_sinks += 1
+        stats.conditioned_source_antichains_visited += 1
+        if (
+            progress_callback is not None
+            and stats.conditioned_source_antichains_visited % progress_every == 0
+        ):
+            progress_callback(stats)
+        if max_antichains is not None and source_antichains_for_sinks > max_antichains:
+            raise CandidateGenerationLimitError(
+                "Conditioned source antichain generation exceeded "
+                f"max_antichains={max_antichains} for sinks={_format_points(sinks)}."
+            )
+        if coverage != full_sink_mask:
+            continue
+
+        sources = tuple(context.source_dag.points[index] for index in source_indices)
+        stats.generated_count += 1
+        if max_candidates is not None and stats.generated_count > max_candidates:
+            raise CandidateGenerationLimitError(
+                f"Candidate generation exceeded max_candidates={max_candidates}."
+            )
+
+        summary = _compact_interval_column_range_summary(sources, sinks, context.bounds)
+        if summary is None:
+            continue
+        if not summary.connected or summary.sources != sources or summary.sinks != sinks:
+            continue
+
+        criterion_data = _extrema_criterion_data_if_passes(
+            sources,
+            sinks,
+            context.bounds,
+            context.support_data,
+            context.criterion,
+        )
+        if criterion_data is None:
+            continue
+
+        filter_column_ranges: Sequence[Optional[tuple[int, int]]] = (
+            summary.materialize() if context.has_layer_filters else summary.compact_ranges()
+        )
+        if not _passes_layer_filters_from_ranges(
+            sources,
+            sinks,
+            filter_column_ranges,
+            context.socle_supports,
+            context.socle_r,
+            context.radical_supports,
+            context.radical_r,
+        ):
+            continue
+
+        source_corners, proper_sources, sink_corners, proper_sinks = criterion_data
+        stats.retained_count += 1
+        column_ranges = (
+            summary.compact_ranges() if context.has_layer_filters else filter_column_ranges
+        )
+        yield IntervalCandidate(
+            interval=Interval(sources, sinks),
+            src=sources,
+            snk=sinks,
+            src_1_circ=source_corners,
+            src_uuset=proper_sources,
+            snk_1_circ=sink_corners,
+            snk_ddset=proper_sinks,
+            column_ranges=column_ranges,
+            points=None,
+        )
+
+
+def _iter_intervals_from_supports_conditioned(
+    bounds: GridBounds,
+    support_data: ResolutionSupportData,
+    *,
+    criterion: str,
+    max_antichains: Optional[int],
+    max_candidates: Optional[int],
+    socle_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
+    socle_filter_r: Optional[int],
+    radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
+    radical_filter_r: Optional[int],
+    stats: CandidateGenerationStats,
+    progress_callback: Optional[Callable[[CandidateGenerationStats], None]],
+    progress_every: int,
+) -> Iterator[IntervalCandidate]:
+    if bounds != support_data.bounds:
+        raise ValueError(f"bounds {bounds} do not match support data bounds {support_data.bounds}.")
+    if criterion not in {"crt0", "crt1", "crt1_2d"}:
+        raise ValueError(f"Unknown criterion: {criterion!r}.")
+    if max_antichains is not None and max_antichains < 0:
+        raise ValueError("max_antichains must be nonnegative.")
+    if max_candidates is not None and max_candidates < 0:
+        raise ValueError("max_candidates must be nonnegative.")
+    if progress_every < 1:
+        raise ValueError("progress_every must be at least 1.")
+
+    context = _prepare_conditioned_interval_search(
+        bounds,
+        support_data,
+        criterion=criterion,
+        socle_layer_supports=socle_layer_supports,
+        socle_filter_r=socle_filter_r,
+        radical_layer_supports=radical_layer_supports,
+        radical_filter_r=radical_filter_r,
+    )
+    for sink_indices in _iter_conditioned_sink_antichains(context):
+        stats.sink_antichains_visited += 1
+        if progress_callback is not None and stats.sink_antichains_visited % progress_every == 0:
+            progress_callback(stats)
+        if max_antichains is not None and stats.sink_antichains_visited > max_antichains:
+            raise CandidateGenerationLimitError(
+                f"Sink antichain generation exceeded max_antichains={max_antichains}."
+            )
+        yield from _iter_intervals_for_sink_antichain(
+            context,
+            sink_indices,
+            max_antichains=max_antichains,
+            max_candidates=max_candidates,
+            stats=stats,
+            progress_callback=progress_callback,
+            progress_every=progress_every,
+        )
+
+
+def _source_point_passes_socle_filter(
+    source: GridPoint,
+    sinks: Sequence[GridPoint],
+    module_socle_layer_supports: Optional[Mapping[int, set[GridPoint]]],
+    socle_filter_r: Optional[int],
+) -> bool:
+    if module_socle_layer_supports is None or socle_filter_r is None:
+        return True
+    height = _interval_height_from_sinks(source, sinks)
+    if height < 0:
+        return False
+    layer = height + 1
+    if layer > socle_filter_r:
+        return True
+    return source in module_socle_layer_supports.get(layer, set())
+
+
+def _extrema_criterion_data_if_passes(
+    sources: tuple[GridPoint, ...],
+    sinks: tuple[GridPoint, ...],
+    bounds: GridBounds,
+    support_data: ResolutionSupportData,
+    criterion: str,
+) -> Optional[
+    tuple[
+        tuple[GridPoint, ...],
+        tuple[GridPoint, ...],
+        tuple[GridPoint, ...],
+        tuple[GridPoint, ...],
+    ]
+]:
+    if not set(sources).issubset(support_data.top_p0_support) or not set(sinks).issubset(
+        support_data.soc_q0_support
+    ):
+        return None
+
+    source_corners = src_1_circ(sources)
+    sink_corners = snk_1_circ(sinks)
+    proper_sources, proper_sinks = proper_sources_sinks_from_extrema(sources, sinks, bounds)
+    if criterion in {"crt1", "crt1_2d"}:
+        if not set(source_corners).union(proper_sources).issubset(support_data.top_p1_support):
+            return None
+        if not set(sink_corners).union(proper_sinks).issubset(support_data.soc_q1_support):
+            return None
+    return source_corners, proper_sources, sink_corners, proper_sinks
+
+
+def _build_source_antichain_dag(
+    points: Iterable[GridPoint],
+    allowed_joins: Optional[Iterable[GridPoint]],
+) -> _AntichainDag:
+    point_tuple = _normalize_points(points)
+    if allowed_joins is None:
+        return _build_unrestricted_antichain_dag(point_tuple)
+
+    by_x: dict[int, list[int]] = {}
+    by_y: dict[int, list[int]] = {}
+    for index, (x_coord, y_coord) in enumerate(point_tuple):
+        by_x.setdefault(x_coord, []).append(index)
+        by_y.setdefault(y_coord, []).append(index)
+
+    successors = [set() for _ in point_tuple]
+    for join_x, join_y in _normalize_points(allowed_joins):
+        left_indices = by_y.get(join_y, ())
+        right_indices = by_x.get(join_x, ())
+        for left_index in left_indices:
+            if point_tuple[left_index][0] >= join_x:
+                continue
+            for right_index in right_indices:
+                if point_tuple[right_index][1] < join_y:
+                    successors[left_index].add(right_index)
+    return _AntichainDag(
+        points=point_tuple,
+        successors=tuple(tuple(sorted(indices)) for indices in successors),
+    )
+
+
+def _build_sink_antichain_dag(
+    points: Iterable[GridPoint],
+    allowed_meets: Optional[Iterable[GridPoint]],
+) -> _AntichainDag:
+    point_tuple = _normalize_points(points)
+    if allowed_meets is None:
+        return _build_unrestricted_antichain_dag(point_tuple)
+
+    by_x: dict[int, list[int]] = {}
+    by_y: dict[int, list[int]] = {}
+    for index, (x_coord, y_coord) in enumerate(point_tuple):
+        by_x.setdefault(x_coord, []).append(index)
+        by_y.setdefault(y_coord, []).append(index)
+
+    successors = [set() for _ in point_tuple]
+    for meet_x, meet_y in _normalize_points(allowed_meets):
+        left_indices = by_x.get(meet_x, ())
+        right_indices = by_y.get(meet_y, ())
+        for left_index in left_indices:
+            if point_tuple[left_index][1] <= meet_y:
+                continue
+            for right_index in right_indices:
+                if point_tuple[right_index][0] > meet_x:
+                    successors[left_index].add(right_index)
+    return _AntichainDag(
+        points=point_tuple,
+        successors=tuple(tuple(sorted(indices)) for indices in successors),
+    )
+
+
+def _build_unrestricted_antichain_dag(points: tuple[GridPoint, ...]) -> _AntichainDag:
+    successors = []
+    for left_index, left in enumerate(points):
+        successors.append(
+            tuple(
+                right_index
+                for right_index in range(left_index + 1, len(points))
+                if left[0] < points[right_index][0] and left[1] > points[right_index][1]
+            )
+        )
+    return _AntichainDag(points=points, successors=tuple(successors))
+
+
+def _iter_antichain_index_paths(
+    dag: _AntichainDag,
+    active_indices: Optional[frozenset[int]] = None,
+) -> Iterator[tuple[int, ...]]:
+    active = active_indices if active_indices is not None else frozenset(range(len(dag.points)))
+
+    def dfs(path: tuple[int, ...], last_index: int) -> Iterator[tuple[int, ...]]:
+        yield path
+        for next_index in dag.successors[last_index]:
+            if next_index in active:
+                yield from dfs(path + (next_index,), next_index)
+
+    for start_index in sorted(active):
+        yield from dfs((start_index,), start_index)
+
+
+def _iter_antichain_paths_with_coverage(
+    dag: _AntichainDag,
+    active_indices: frozenset[int],
+    coverage_masks: Mapping[int, int],
+    full_coverage: int,
+) -> Iterator[tuple[tuple[int, ...], int]]:
+    reachable_coverage = [0] * len(dag.points)
+    for point_index in range(len(dag.points) - 1, -1, -1):
+        if point_index not in active_indices:
+            continue
+        coverage = coverage_masks[point_index]
+        for next_index in dag.successors[point_index]:
+            if next_index in active_indices:
+                coverage |= reachable_coverage[next_index]
+        reachable_coverage[point_index] = coverage
+
+    def dfs(
+        path: tuple[int, ...],
+        last_index: int,
+        coverage: int,
+    ) -> Iterator[tuple[tuple[int, ...], int]]:
+        yield path, coverage
+        for next_index in dag.successors[last_index]:
+            if next_index not in active_indices:
+                continue
+            if coverage != full_coverage and coverage | reachable_coverage[next_index] != full_coverage:
+                continue
+            yield from dfs(
+                path + (next_index,),
+                next_index,
+                coverage | coverage_masks[next_index],
+            )
+
+    for start_index in sorted(active_indices):
+        if reachable_coverage[start_index] != full_coverage:
+            continue
+        yield from dfs((start_index,), start_index, coverage_masks[start_index])
+
+
+def _compact_interval_column_range_summary(
+    sources: Sequence[GridPoint],
+    sinks: Sequence[GridPoint],
+    bounds: GridBounds,
+) -> Optional[_CompactColumnRangeSummary]:
+    for point in (*sources, *sinks):
+        if not bounds.contains(point):
+            return None
+
+    max_x, _max_y = bounds.max_grade
+    source_by_x = sorted(sources)
+    sink_by_x = sorted(sinks)
+    breakpoints = {0, max_x + 1}
+    breakpoints.update(source[0] for source in source_by_x)
+    breakpoints.update(sink[0] + 1 for sink in sink_by_x if sink[0] + 1 <= max_x + 1)
+    ordered_breakpoints = sorted(breakpoints)
+    segments = []
+    for start, end in zip(ordered_breakpoints, ordered_breakpoints[1:]):
+        if start >= end:
+            continue
+        lower_y = _segment_lower_y(start, source_by_x)
+        upper_y = _segment_upper_y(start, sink_by_x)
+        value = (
+            (lower_y, upper_y)
+            if lower_y is not None and upper_y is not None and lower_y <= upper_y
+            else None
+        )
+        segments.append((start, end, value))
+
+    return _compact_summary_from_segments(tuple(segments), max_x + 1)
+
+
+def _compact_summary_from_segments(
+    segments: tuple[tuple[int, int, Optional[tuple[int, int]]], ...],
+    width: int,
+) -> Optional[_CompactColumnRangeSummary]:
+    has_nonempty_column = False
+    sources = []
+    best_lower = None
+    sink_candidates = []
+    previous_range = None
+    connected = True
+
+    for start, end, value in segments:
+        if value is None:
+            continue
+        lower_y, upper_y = value
+        has_nonempty_column = True
+        if best_lower is None or lower_y < best_lower:
+            sources.append((start, lower_y))
+            best_lower = lower_y
+        sink_candidates.append((end - 1, upper_y))
+        if previous_range is not None:
+            previous_lower, _previous_upper = previous_range
+            if previous_lower > upper_y:
+                connected = False
+        previous_range = value
+
+    if not has_nonempty_column:
+        return None
+
+    sinks = []
+    best_upper = None
+    for x_coord, upper_y in reversed(sink_candidates):
+        if best_upper is None or upper_y > best_upper:
+            sinks.append((x_coord, upper_y))
+            best_upper = upper_y
+
+    return _CompactColumnRangeSummary(
+        segments=segments,
+        sources=tuple(sources),
+        sinks=tuple(sorted(sinks)),
+        connected=connected,
+        width=width,
+    )
+
+
 def _enumerate_intervals_from_supports_with_stats(
     bounds: GridBounds,
     support_data: ResolutionSupportData,
@@ -1611,79 +2246,23 @@ def _enumerate_intervals_from_supports_with_stats(
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
     radical_filter_r: Optional[int] = None,
 ) -> tuple[list[IntervalCandidate], int]:
-    if bounds != support_data.bounds:
-        raise ValueError(f"bounds {bounds} do not match support data bounds {support_data.bounds}.")
-
-    source_adjacent_allowed: Optional[Callable[[GridPoint, GridPoint], bool]] = None
-    sink_adjacent_allowed: Optional[Callable[[GridPoint, GridPoint], bool]] = None
-    if criterion in {"crt1", "crt1_2d"}:
-        top_p1_support = set(support_data.top_p1_support)
-        soc_q1_support = set(support_data.soc_q1_support)
-        source_adjacent_allowed = lambda left, right: _join_grid(left, right) in top_p1_support
-        sink_adjacent_allowed = lambda left, right: _meet_grid(left, right) in soc_q1_support
-
-    source_antichains = _generate_antichains(
-        support_data.top_p0_support,
-        max_antichains,
-        adjacent_pair_allowed=source_adjacent_allowed,
+    stats = CandidateGenerationStats()
+    retained = list(
+        iter_intervals_from_supports(
+            bounds,
+            support_data,
+            criterion=criterion,
+            max_antichains=max_antichains,
+            max_candidates=max_candidates,
+            socle_layer_supports=socle_layer_supports,
+            socle_filter_r=socle_filter_r,
+            radical_layer_supports=radical_layer_supports,
+            radical_filter_r=radical_filter_r,
+            stats=stats,
+        )
     )
-    sink_antichains = _generate_antichains(
-        support_data.soc_q0_support,
-        max_antichains,
-        adjacent_pair_allowed=sink_adjacent_allowed,
-    )
-    normalized_socle_supports, effective_socle_r = _normalize_optional_socle_filter(
-        socle_layer_supports,
-        socle_filter_r,
-    )
-    normalized_radical_supports, effective_radical_r = _normalize_optional_radical_filter(
-        radical_layer_supports,
-        radical_filter_r,
-    )
-
-    retained: list[IntervalCandidate] = []
-    seen_intervals: set[tuple[tuple[GridPoint, ...], tuple[GridPoint, ...]]] = set()
-    generated_count = 0
-    for sources in source_antichains:
-        for sinks in sink_antichains:
-            if not _source_sink_pair_feasible(sources, sinks):
-                continue
-            generated_count += 1
-            if max_candidates is not None and generated_count > max_candidates:
-                raise CandidateGenerationLimitError(
-                    f"Candidate generation exceeded max_candidates={max_candidates}."
-                )
-            summary = _interval_column_range_summary(sources, sinks, bounds)
-            if summary is None:
-                continue
-            column_ranges = summary.column_ranges
-            if not summary.connected or summary.sources != tuple(sources) or summary.sinks != tuple(sinks):
-                continue
-            if not _passes_layer_filters_from_ranges(
-                sources,
-                sinks,
-                column_ranges,
-                normalized_socle_supports,
-                effective_socle_r,
-                normalized_radical_supports,
-                effective_radical_r,
-            ):
-                continue
-            interval_key = (sources, sinks)
-            if interval_key in seen_intervals:
-                continue
-            seen_intervals.add(interval_key)
-            candidate = _candidate_from_extrema_if_passes(
-                sources,
-                sinks,
-                column_ranges,
-                bounds,
-                support_data,
-                criterion,
-            )
-            if candidate is not None:
-                retained.append(candidate)
-    return retained, generated_count
+    retained.sort(key=lambda candidate: (candidate.src, candidate.snk))
+    return retained, stats.generated_count
 
 
 def _candidate_from_extrema(
@@ -2890,13 +3469,12 @@ def _active_grade_masks_by_x(
     bounds: GridBounds,
 ) -> tuple[tuple[tuple[int, int], ...], ...]:
     exact_by_x = _grade_bit_masks_by_x(grades, bounds)
-    active_by_x: list[tuple[tuple[int, int], ...]] = []
-    for x_coord in range(bounds.max_grade[0] + 1):
-        y_masks: dict[int, int] = {}
-        for exact_x in range(x_coord, bounds.max_grade[0] + 1):
-            for y_coord, point_mask in exact_by_x[exact_x]:
-                y_masks[y_coord] = y_masks.get(y_coord, 0) | point_mask
-        active_by_x.append(tuple(sorted(y_masks.items())))
+    active_by_x: list[tuple[tuple[int, int], ...]] = [() for _ in exact_by_x]
+    y_masks: dict[int, int] = {}
+    for x_coord in range(bounds.max_grade[0], -1, -1):
+        for y_coord, point_mask in exact_by_x[x_coord]:
+            y_masks[y_coord] = y_masks.get(y_coord, 0) | point_mask
+        active_by_x[x_coord] = tuple(sorted(y_masks.items()))
     return tuple(active_by_x)
 
 
@@ -2933,6 +3511,12 @@ def _grade_mask_in_column_ranges(
 
 
 def _column_ranges_size(column_ranges: Sequence[Optional[tuple[int, int]]]) -> int:
+    if isinstance(column_ranges, _CompactColumnRanges):
+        return sum(
+            (end - start) * (value[1] - value[0] + 1)
+            for start, end, value in column_ranges.segments
+            if value is not None
+        )
     size = 0
     for value in column_ranges:
         if value is None:
@@ -2945,6 +3529,20 @@ def _column_ranges_size(column_ranges: Sequence[Optional[tuple[int, int]]]) -> i
 def _column_ranges_bounds(
     column_ranges: Sequence[Optional[tuple[int, int]]],
 ) -> Optional[_ColumnRangeBounds]:
+    if isinstance(column_ranges, _CompactColumnRanges):
+        nonempty_segments = tuple(
+            (start, end, value)
+            for start, end, value in column_ranges.segments
+            if value is not None
+        )
+        if not nonempty_segments:
+            return None
+        return _ColumnRangeBounds(
+            min_x=nonempty_segments[0][0],
+            max_x=nonempty_segments[-1][1] - 1,
+            min_y=min(value[0] for _start, _end, value in nonempty_segments),
+            max_y=max(value[1] for _start, _end, value in nonempty_segments),
+        )
     min_x = None
     max_x = None
     min_y = None
@@ -2963,6 +3561,13 @@ def _column_ranges_bounds(
 
 
 def _column_ranges_max_y(column_ranges: Sequence[Optional[tuple[int, int]]]) -> Optional[int]:
+    if isinstance(column_ranges, _CompactColumnRanges):
+        values = tuple(
+            value
+            for _start, _end, value in column_ranges.segments
+            if value is not None
+        )
+        return max((value[1] for value in values), default=None)
     max_y = None
     for value in column_ranges:
         if value is None:
