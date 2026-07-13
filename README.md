@@ -174,7 +174,25 @@ The current implementation includes:
 - user-controlled process parallelism for the streaming candidate and
   multiplicity computation: one worker preserves serial execution, while an
   integer greater than one uses exactly that many worker processes;
+- optimized finite-grid socle/radical layer-support computation with optional
+  process parallelism over independent x-coordinate blocks;
+- reusable, source-validated layer-support outputs;
 - comparison of the projective and injective multiplicity results.
+
+The optional socle/radical layer-support preprocessing has a separate parallel
+setting, `LAYER_SUPPORT_WORKERS`, in both filtration multiplicity notebooks.
+Set it to `1` for serial execution or to an integer greater than one to use up
+to that many worker processes, capped by the number of x coordinates.  The
+implementation groups generators at repeated grades and incrementally sweeps
+the y coordinate within each fixed x column; x columns are assigned cyclically
+to workers to balance the monotone workload.  This parallelism does not change
+the computed layer supports.
+
+Computed socle and radical layer supports are written to
+`outputs/finite_grid_layer_supports/` as compressed JSON Lines files.  Reuse is
+controlled by `REUSE_LAYER_SUPPORT_OUTPUTS`; each file records the source name,
+source SHA-256 digest, layer range, stopping rule, and detail mode, so a changed
+input or configuration is recomputed instead of silently loading stale data.
 
 ### Example Timings
 

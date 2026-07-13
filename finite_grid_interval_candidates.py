@@ -9,6 +9,13 @@ multiplicity.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right, insort
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+import gzip
+import hashlib
+import json
+from multiprocessing import get_context
+import os
 import re
 from dataclasses import dataclass
 from itertools import combinations
@@ -27,6 +34,9 @@ GridPoint = tuple[int, int]
 PathLike = str | Path
 ZeroPairOracle = Callable[[GridPoint, GridPoint], bool]
 POINT_PATTERN = re.compile(r"\((-?\d+),\s*(-?\d+)\)")
+_LAYER_SUPPORT_CACHE_FORMAT = "mpintinv_finite_grid_layer_supports"
+_LAYER_SUPPORT_CACHE_VERSION = 3
+_LAYER_SUPPORT_OUTPUT_DIRECTORY = "finite_grid_layer_supports"
 
 
 class CandidateParseError(ValueError):
@@ -355,6 +365,9 @@ class SocleLayerSupportComputation:
     copresentation: InjectiveCopresentationData
     max_layer: int
     layers: tuple[SocleLayerSupport, ...]
+    workers_used: int = 1
+    cache_path: Optional[Path] = None
+    loaded_from_cache: bool = False
 
     def layer(self, layer: int) -> SocleLayerSupport:
         for support in self.layers:
@@ -382,12 +395,23 @@ class RadicalLayerSupportComputation:
     presentation: ProjectivePresentationData
     max_layer: int
     layers: tuple[RadicalLayerSupport, ...]
+    workers_used: int = 1
+    cache_path: Optional[Path] = None
+    loaded_from_cache: bool = False
 
     def layer(self, layer: int) -> RadicalLayerSupport:
         for support in self.layers:
             if support.layer == layer:
                 return support
         raise KeyError(f"No radical layer {layer} in this computation.")
+
+
+@dataclass(frozen=True)
+class _LayerSupportBlockResult:
+    """Sparse layer data produced by one independent x-coordinate block."""
+
+    supports: tuple[tuple[int, tuple[GridPoint, ...]], ...]
+    dimensions: tuple[tuple[int, tuple[tuple[GridPoint, int], ...]], ...]
 
 
 @dataclass(frozen=True)
@@ -514,6 +538,42 @@ def load_projective_presentation_data(projective_txt: PathLike) -> ProjectivePre
     )
 
 
+def default_layer_support_output_path(
+    source_txt: PathLike,
+    kind: str,
+    *,
+    max_layer: int,
+    min_layer: int = 1,
+    stop_at_empty: bool = False,
+    support_only: bool = False,
+    output_dir: Optional[PathLike] = None,
+) -> Path:
+    """Return a stable, general-purpose output path for computed layer data.
+
+    The default directory is ``outputs/finite_grid_layer_supports`` beside this
+    module.  The path encodes every mathematical option, while the cache file
+    itself also records and validates the complete source-file SHA-256 digest.
+    """
+
+    normalized_kind = kind.strip().lower()
+    if normalized_kind not in {"socle", "radical"}:
+        raise ValueError("kind must be either 'socle' or 'radical'.")
+    source = Path(source_txt).expanduser().resolve()
+    root = (
+        Path(output_dir)
+        if output_dir is not None
+        else Path(__file__).resolve().parent / "outputs" / _LAYER_SUPPORT_OUTPUT_DIRECTORY
+    )
+    source_label = source.stem[:96].rstrip("._-")
+    source_content_digest = _file_sha256(source)[:12]
+    detail_label = "supports" if support_only else "dimensions"
+    stop_label = "stop_at_empty" if stop_at_empty else "full_range"
+    return root / (
+        f"{source_label}.{normalized_kind}_layers.L{min_layer}-L{max_layer}."
+        f"{detail_label}.{stop_label}.{source_content_digest}.jsonl.gz"
+    )
+
+
 def compute_radical_layer_supports_from_projective_txt(
     projective_txt: PathLike,
     max_layer: int,
@@ -521,17 +581,58 @@ def compute_radical_layer_supports_from_projective_txt(
     min_layer: int = 1,
     stop_at_empty: bool = False,
     support_only: bool = False,
+    workers: int = 1,
+    cache_path: Optional[PathLike] = None,
+    reuse_cache: bool = True,
 ) -> RadicalLayerSupportComputation:
-    """Compute radical-layer supports directly from a finite-grid projective txt file."""
+    """Compute radical-layer supports from a projective txt file.
+
+    ``workers`` partitions the finite grid into independent x-coordinate
+    blocks.  When ``cache_path`` is provided, a versioned cache is validated
+    against the source-file digest and all mathematical parameters before it
+    is reused.
+    """
 
     presentation = load_projective_presentation_data(projective_txt)
-    return compute_radical_layer_supports(
+    cache = Path(cache_path) if cache_path is not None else None
+    cache_key = _layer_support_cache_key(
+        "radical",
+        Path(projective_txt),
+        max_layer=max_layer,
+        min_layer=min_layer,
+        stop_at_empty=stop_at_empty,
+        support_only=support_only,
+    )
+    if cache is not None and reuse_cache:
+        cached = _load_radical_layer_support_cache(cache, cache_key, presentation)
+        if cached is not None:
+            return cached
+
+    computed = compute_radical_layer_supports(
         presentation,
         max_layer,
         min_layer=min_layer,
         stop_at_empty=stop_at_empty,
         support_only=support_only,
+        workers=workers,
     )
+    result = RadicalLayerSupportComputation(
+        presentation=computed.presentation,
+        max_layer=computed.max_layer,
+        layers=computed.layers,
+        workers_used=computed.workers_used,
+        cache_path=cache,
+        loaded_from_cache=False,
+    )
+    if cache is not None:
+        _write_layer_support_cache(
+            cache,
+            cache_key,
+            result.max_layer,
+            result.layers,
+            grid_height=result.presentation.bounds.dimensions[1],
+        )
+    return result
 
 
 def compute_radical_layer_supports(
@@ -541,6 +642,7 @@ def compute_radical_layer_supports(
     min_layer: int = 1,
     stop_at_empty: bool = False,
     support_only: bool = False,
+    workers: int = 1,
 ) -> RadicalLayerSupportComputation:
     """Compute supports of ``rad^(j-1) M / rad^j M`` from ``P_1 -> P_0``.
 
@@ -569,50 +671,19 @@ def compute_radical_layer_supports(
             f"{presentation.bounds.max_grade}."
         )
 
-    if support_only:
-        layer_supports: list[set[GridPoint]] = [set() for _ in range(max_layer + 1)]
-        layer_dimensions: list[dict[GridPoint, int]] = []
-    else:
-        layer_supports = []
-        layer_dimensions = [dict() for _ in range(max_layer + 1)]
-
-    row_column_masks = _row_column_masks(len(presentation.p0_grades), presentation.matrix_columns)
-    max_x, max_y = presentation.bounds.max_grade
-    max_depth = max_layer - 1
-
-    for x0 in range(max_x + 1):
-        for x1 in range(max_y + 1):
-            point = (x0, x1)
-            active_column_mask = 0
-            for column_index, grade in enumerate(presentation.p1_grades):
-                if _leq(grade, point):
-                    active_column_mask |= 1 << column_index
-
-            events: dict[int, list[int]] = {}
-            for row_index, grade in enumerate(presentation.p0_grades):
-                if not _leq(grade, point):
-                    continue
-                depth = _l1_distance(grade, point)
-                if depth <= max_depth:
-                    events.setdefault(depth, []).append(row_index)
-            if not events:
-                continue
-
-            basis = _GF2IncrementalRank()
-            previous_rank = 0
-            for depth in range(0, max_depth + 1):
-                rows_at_layer = events.get(depth, ())
-                for row_index in rows_at_layer:
-                    basis.add(row_column_masks[row_index] & active_column_mask)
-                rank_increase = basis.rank - previous_rank
-                layer_dimension = len(rows_at_layer) - rank_increase
-                layer = depth + 1
-                if layer_dimension > 0 and layer >= min_layer:
-                    if support_only:
-                        layer_supports[layer].add(point)
-                    else:
-                        layer_dimensions[layer][point] = layer_dimension
-                previous_rank = basis.rank
+    worker_count = _validated_layer_worker_count(workers, presentation.bounds.dimensions[0])
+    block_results = _compute_radical_layer_blocks(
+        presentation,
+        max_layer=max_layer,
+        min_layer=min_layer,
+        support_only=support_only,
+        workers=worker_count,
+    )
+    layer_supports, layer_dimensions = _merge_layer_support_blocks(
+        block_results,
+        max_layer=max_layer,
+        support_only=support_only,
+    )
 
     final_max_layer = max_layer
     if stop_at_empty:
@@ -644,6 +715,7 @@ def compute_radical_layer_supports(
         presentation=presentation,
         max_layer=final_max_layer,
         layers=layers,
+        workers_used=worker_count,
     )
 
 
@@ -671,23 +743,61 @@ def compute_socle_layer_supports_from_injective_txt(
     min_layer: int = 1,
     stop_at_empty: bool = False,
     support_only: bool = False,
+    workers: int = 1,
+    cache_path: Optional[PathLike] = None,
+    reuse_cache: bool = True,
 ) -> SocleLayerSupportComputation:
-    """Compute socle-layer supports directly from a finite-grid injective txt file.
+    """Compute socle-layer supports from a finite-grid injective txt file.
 
     ``max_layer`` is the largest layer to compute.  On a grid with upper
     coordinate ``(n, m)``, the allowed maximum is ``n + m + 1``.  Set
     ``min_layer=2`` when the ordinary socle support from ``Q^0`` is already
-    displayed elsewhere.
+    displayed elsewhere.  ``workers`` partitions the finite grid into
+    independent x-coordinate blocks.  When ``cache_path`` is provided, a
+    versioned cache is validated against the source-file digest and all
+    mathematical parameters before it is reused.
     """
 
     copresentation = load_injective_copresentation_data(injective_txt)
-    return compute_socle_layer_supports(
+    cache = Path(cache_path) if cache_path is not None else None
+    cache_key = _layer_support_cache_key(
+        "socle",
+        Path(injective_txt),
+        max_layer=max_layer,
+        min_layer=min_layer,
+        stop_at_empty=stop_at_empty,
+        support_only=support_only,
+    )
+    if cache is not None and reuse_cache:
+        cached = _load_socle_layer_support_cache(cache, cache_key, copresentation)
+        if cached is not None:
+            return cached
+
+    computed = compute_socle_layer_supports(
         copresentation,
         max_layer,
         min_layer=min_layer,
         stop_at_empty=stop_at_empty,
         support_only=support_only,
+        workers=workers,
     )
+    result = SocleLayerSupportComputation(
+        copresentation=computed.copresentation,
+        max_layer=computed.max_layer,
+        layers=computed.layers,
+        workers_used=computed.workers_used,
+        cache_path=cache,
+        loaded_from_cache=False,
+    )
+    if cache is not None:
+        _write_layer_support_cache(
+            cache,
+            cache_key,
+            result.max_layer,
+            result.layers,
+            grid_height=result.copresentation.bounds.dimensions[1],
+        )
+    return result
 
 
 def compute_socle_layer_supports(
@@ -697,6 +807,7 @@ def compute_socle_layer_supports(
     min_layer: int = 1,
     stop_at_empty: bool = False,
     support_only: bool = False,
+    workers: int = 1,
 ) -> SocleLayerSupportComputation:
     """Compute supports of ``soc^j M / soc^{j-1} M`` from ``Q^0 -> Q^1``.
 
@@ -725,44 +836,19 @@ def compute_socle_layer_supports(
             f"{copresentation.bounds.max_grade}."
         )
 
-    if support_only:
-        layer_supports: list[set[GridPoint]] = [set() for _ in range(max_layer + 1)]
-        layer_dimensions: list[dict[GridPoint, int]] = []
-    else:
-        layer_supports = []
-        layer_dimensions = [dict() for _ in range(max_layer + 1)]
-    column_masks = _column_row_masks(copresentation.matrix_columns)
-    max_x, max_y = copresentation.bounds.max_grade
-
-    for x0 in range(max_x + 1):
-        for x1 in range(max_y + 1):
-            point = (x0, x1)
-            row_mask = _active_row_mask(point, copresentation.q1_grades)
-            events: dict[int, list[int]] = {}
-            for column_index, grade in enumerate(copresentation.q0_grades):
-                if not _leq(point, grade):
-                    continue
-                layer = _l1_distance(point, grade) + 1
-                if layer <= max_layer:
-                    events.setdefault(layer, []).append(column_index)
-            if not events:
-                continue
-
-            basis = _GF2IncrementalRank()
-            active_columns = 0
-            previous_socle_dimension = 0
-            for layer in sorted(events):
-                for column_index in events[layer]:
-                    active_columns += 1
-                    basis.add(column_masks[column_index] & row_mask)
-                socle_dimension = active_columns - basis.rank
-                layer_dimension = socle_dimension - previous_socle_dimension
-                if layer_dimension > 0 and layer >= min_layer:
-                    if support_only:
-                        layer_supports[layer].add(point)
-                    else:
-                        layer_dimensions[layer][point] = layer_dimension
-                previous_socle_dimension = socle_dimension
+    worker_count = _validated_layer_worker_count(workers, copresentation.bounds.dimensions[0])
+    block_results = _compute_socle_layer_blocks(
+        copresentation,
+        max_layer=max_layer,
+        min_layer=min_layer,
+        support_only=support_only,
+        workers=worker_count,
+    )
+    layer_supports, layer_dimensions = _merge_layer_support_blocks(
+        block_results,
+        max_layer=max_layer,
+        support_only=support_only,
+    )
 
     final_max_layer = max_layer
     if stop_at_empty:
@@ -794,6 +880,7 @@ def compute_socle_layer_supports(
         copresentation=copresentation,
         max_layer=final_max_layer,
         layers=layers,
+        workers_used=worker_count,
     )
 
 
@@ -3822,6 +3909,560 @@ def _is_connected_points(points: Sequence[GridPoint]) -> bool:
 
 def _l1_distance(left: GridPoint, right: GridPoint) -> int:
     return abs(left[0] - right[0]) + abs(left[1] - right[1])
+
+
+def _validated_layer_worker_count(workers: int, x_count: int) -> int:
+    if isinstance(workers, bool) or not isinstance(workers, int):
+        raise TypeError("workers must be an integer.")
+    if workers < 1:
+        raise ValueError("workers must be at least 1.")
+    return min(workers, x_count)
+
+
+def _partition_x_blocks(x_count: int, workers: int) -> tuple[tuple[int, int, int], ...]:
+    block_count = min(x_count, workers)
+    return tuple(
+        (offset, x_count, block_count)
+        for offset in range(block_count)
+    )
+
+
+def _group_indices_by_grade(
+    grades: Sequence[GridPoint],
+) -> tuple[tuple[int, int, tuple[int, ...]], ...]:
+    grouped: dict[GridPoint, list[int]] = {}
+    for index, grade in enumerate(grades):
+        grouped.setdefault(grade, []).append(index)
+    return tuple(
+        (grade[0], grade[1], tuple(indices))
+        for grade, indices in sorted(grouped.items())
+    )
+
+
+def _group_masks_by_grade(
+    grades: Sequence[GridPoint],
+) -> tuple[tuple[int, int, int], ...]:
+    grouped: dict[GridPoint, int] = {}
+    for index, grade in enumerate(grades):
+        grouped[grade] = grouped.get(grade, 0) | (1 << index)
+    return tuple(
+        (grade[0], grade[1], mask)
+        for grade, mask in sorted(grouped.items())
+    )
+
+
+def _compute_socle_layer_blocks(
+    copresentation: InjectiveCopresentationData,
+    *,
+    max_layer: int,
+    min_layer: int,
+    support_only: bool,
+    workers: int,
+) -> Iterator[_LayerSupportBlockResult]:
+    blocks = _partition_x_blocks(copresentation.bounds.dimensions[0], workers)
+    if len(blocks) == 1:
+        yield _compute_socle_layer_block(
+            copresentation,
+            blocks[0][0],
+            blocks[0][1],
+            blocks[0][2],
+            max_layer,
+            min_layer,
+            support_only,
+        )
+        return
+
+    with ProcessPoolExecutor(
+        max_workers=len(blocks),
+        mp_context=get_context("spawn"),
+    ) as executor:
+        pending = {
+            executor.submit(
+                _compute_socle_layer_block,
+                copresentation,
+                start,
+                stop,
+                step,
+                max_layer,
+                min_layer,
+                support_only,
+            )
+            for start, stop, step in blocks
+        }
+        while pending:
+            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                yield future.result()
+
+
+def _compute_socle_layer_block(
+    copresentation: InjectiveCopresentationData,
+    x_start: int,
+    x_stop: int,
+    x_step: int,
+    max_layer: int,
+    min_layer: int,
+    support_only: bool,
+) -> _LayerSupportBlockResult:
+    """Compute socle supports while incrementally sweeping each x-column."""
+
+    column_masks = _column_row_masks(copresentation.matrix_columns)
+    q0_grade_groups = _group_indices_by_grade(copresentation.q0_grades)
+    q1_grade_masks = _group_masks_by_grade(copresentation.q1_grades)
+    max_y = copresentation.bounds.max_grade[1]
+    supports: dict[int, list[GridPoint]] = {}
+    dimensions: dict[int, list[tuple[GridPoint, int]]] = {}
+
+    for x_coord in range(x_start, x_stop, x_step):
+        row_masks_starting_at_y = [0] * (max_y + 1)
+        for grade_x, grade_y, row_mask in q1_grade_masks:
+            if x_coord <= grade_x:
+                row_masks_starting_at_y[grade_y] |= row_mask
+
+        columns_starting_at_y: list[list[tuple[int, tuple[int, ...]]]] = [
+            [] for _ in range(max_y + 1)
+        ]
+        for grade_x, grade_y, column_indices in q0_grade_groups:
+            if x_coord <= grade_x and grade_x - x_coord < max_layer:
+                columns_starting_at_y[grade_y].append(
+                    (grade_x + grade_y, column_indices)
+                )
+
+        active_row_mask = 0
+        active_columns_by_diagonal: dict[int, list[int]] = {}
+        active_diagonals: list[int] = []
+        for y_coord in range(max_y, -1, -1):
+            active_row_mask |= row_masks_starting_at_y[y_coord]
+            for diagonal, column_indices in columns_starting_at_y[y_coord]:
+                columns = active_columns_by_diagonal.get(diagonal)
+                if columns is None:
+                    columns = []
+                    active_columns_by_diagonal[diagonal] = columns
+                    insort(active_diagonals, diagonal)
+                columns.extend(column_indices)
+
+            last_diagonal = x_coord + y_coord + max_layer - 1
+            diagonal_stop = bisect_right(active_diagonals, last_diagonal)
+            if diagonal_stop == 0:
+                continue
+
+            point = (x_coord, y_coord)
+            basis = _GF2IncrementalRank()
+            active_column_count = 0
+            previous_socle_dimension = 0
+            for diagonal_index in range(diagonal_stop):
+                diagonal = active_diagonals[diagonal_index]
+                column_indices = active_columns_by_diagonal[diagonal]
+                for column_index in column_indices:
+                    active_column_count += 1
+                    basis.add(column_masks[column_index] & active_row_mask)
+                socle_dimension = active_column_count - basis.rank
+                layer_dimension = socle_dimension - previous_socle_dimension
+                layer = diagonal - x_coord - y_coord + 1
+                if layer_dimension > 0 and layer >= min_layer:
+                    if support_only:
+                        supports.setdefault(layer, []).append(point)
+                    else:
+                        dimensions.setdefault(layer, []).append((point, layer_dimension))
+                previous_socle_dimension = socle_dimension
+
+    return _LayerSupportBlockResult(
+        supports=tuple(
+            (layer, tuple(points)) for layer, points in sorted(supports.items())
+        ),
+        dimensions=tuple(
+            (layer, tuple(values)) for layer, values in sorted(dimensions.items())
+        ),
+    )
+
+
+def _compute_radical_layer_blocks(
+    presentation: ProjectivePresentationData,
+    *,
+    max_layer: int,
+    min_layer: int,
+    support_only: bool,
+    workers: int,
+) -> Iterator[_LayerSupportBlockResult]:
+    blocks = _partition_x_blocks(presentation.bounds.dimensions[0], workers)
+    if len(blocks) == 1:
+        yield _compute_radical_layer_block(
+            presentation,
+            blocks[0][0],
+            blocks[0][1],
+            blocks[0][2],
+            max_layer,
+            min_layer,
+            support_only,
+        )
+        return
+
+    with ProcessPoolExecutor(
+        max_workers=len(blocks),
+        mp_context=get_context("spawn"),
+    ) as executor:
+        pending = {
+            executor.submit(
+                _compute_radical_layer_block,
+                presentation,
+                start,
+                stop,
+                step,
+                max_layer,
+                min_layer,
+                support_only,
+            )
+            for start, stop, step in blocks
+        }
+        while pending:
+            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                yield future.result()
+
+
+def _compute_radical_layer_block(
+    presentation: ProjectivePresentationData,
+    x_start: int,
+    x_stop: int,
+    x_step: int,
+    max_layer: int,
+    min_layer: int,
+    support_only: bool,
+) -> _LayerSupportBlockResult:
+    """Compute radical supports while incrementally sweeping each x-column."""
+
+    row_column_masks = _row_column_masks(
+        len(presentation.p0_grades),
+        presentation.matrix_columns,
+    )
+    p0_grade_groups = _group_indices_by_grade(presentation.p0_grades)
+    p1_grade_masks = _group_masks_by_grade(presentation.p1_grades)
+    max_y = presentation.bounds.max_grade[1]
+    max_depth = max_layer - 1
+    supports: dict[int, list[GridPoint]] = {}
+    dimensions: dict[int, list[tuple[GridPoint, int]]] = {}
+
+    for x_coord in range(x_start, x_stop, x_step):
+        column_masks_starting_at_y = [0] * (max_y + 1)
+        for grade_x, grade_y, column_mask in p1_grade_masks:
+            if grade_x <= x_coord:
+                column_masks_starting_at_y[grade_y] |= column_mask
+
+        rows_starting_at_y: list[list[tuple[int, tuple[int, ...]]]] = [
+            [] for _ in range(max_y + 1)
+        ]
+        for grade_x, grade_y, row_indices in p0_grade_groups:
+            if grade_x <= x_coord and x_coord - grade_x <= max_depth:
+                rows_starting_at_y[grade_y].append(
+                    (grade_x + grade_y, row_indices)
+                )
+
+        active_column_mask = 0
+        active_rows_by_diagonal: dict[int, list[int]] = {}
+        active_diagonals: list[int] = []
+        for y_coord in range(max_y + 1):
+            active_column_mask |= column_masks_starting_at_y[y_coord]
+            for diagonal, row_indices in rows_starting_at_y[y_coord]:
+                rows = active_rows_by_diagonal.get(diagonal)
+                if rows is None:
+                    rows = []
+                    active_rows_by_diagonal[diagonal] = rows
+                    insort(active_diagonals, diagonal)
+                rows.extend(row_indices)
+
+            point_diagonal = x_coord + y_coord
+            first_diagonal = point_diagonal - max_depth
+            diagonal_start = bisect_left(active_diagonals, first_diagonal)
+            if diagonal_start == len(active_diagonals):
+                continue
+
+            point = (x_coord, y_coord)
+            basis = _GF2IncrementalRank()
+            previous_rank = 0
+            for diagonal_index in range(
+                len(active_diagonals) - 1,
+                diagonal_start - 1,
+                -1,
+            ):
+                diagonal = active_diagonals[diagonal_index]
+                row_indices = active_rows_by_diagonal[diagonal]
+                for row_index in row_indices:
+                    basis.add(row_column_masks[row_index] & active_column_mask)
+                rank_increase = basis.rank - previous_rank
+                layer_dimension = len(row_indices) - rank_increase
+                layer = point_diagonal - diagonal + 1
+                if layer_dimension > 0 and layer >= min_layer:
+                    if support_only:
+                        supports.setdefault(layer, []).append(point)
+                    else:
+                        dimensions.setdefault(layer, []).append((point, layer_dimension))
+                previous_rank = basis.rank
+
+    return _LayerSupportBlockResult(
+        supports=tuple(
+            (layer, tuple(points)) for layer, points in sorted(supports.items())
+        ),
+        dimensions=tuple(
+            (layer, tuple(values)) for layer, values in sorted(dimensions.items())
+        ),
+    )
+
+
+def _merge_layer_support_blocks(
+    block_results: Iterable[_LayerSupportBlockResult],
+    *,
+    max_layer: int,
+    support_only: bool,
+) -> tuple[list[list[GridPoint]], list[dict[GridPoint, int]]]:
+    if support_only:
+        layer_supports = [[] for _ in range(max_layer + 1)]
+        layer_dimensions: list[dict[GridPoint, int]] = []
+        for block in block_results:
+            for layer, points in block.supports:
+                layer_supports[layer].extend(points)
+    else:
+        layer_supports = []
+        layer_dimensions = [dict() for _ in range(max_layer + 1)]
+        for block in block_results:
+            for layer, values in block.dimensions:
+                layer_dimensions[layer].update(values)
+    return layer_supports, layer_dimensions
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _layer_support_cache_key(
+    kind: str,
+    source_path: Path,
+    *,
+    max_layer: int,
+    min_layer: int,
+    stop_at_empty: bool,
+    support_only: bool,
+) -> dict[str, object]:
+    resolved_source = source_path.expanduser().resolve()
+    source_stat = resolved_source.stat()
+    return {
+        "kind": kind,
+        "source_name": resolved_source.name,
+        "source_size": source_stat.st_size,
+        "source_sha256": _file_sha256(resolved_source),
+        "max_layer": max_layer,
+        "min_layer": min_layer,
+        "stop_at_empty": stop_at_empty,
+        "support_only": support_only,
+    }
+
+
+def _write_layer_support_cache(
+    cache_path: Path,
+    cache_key: Mapping[str, object],
+    result_max_layer: int,
+    layers: Sequence[SocleLayerSupport | RadicalLayerSupport],
+    *,
+    grid_height: int,
+) -> None:
+    metadata = {
+        "format": _LAYER_SUPPORT_CACHE_FORMAT,
+        "version": _LAYER_SUPPORT_CACHE_VERSION,
+        "key": dict(cache_key),
+        "result_max_layer": result_max_layer,
+        "grid_height": grid_height,
+        "layer_count": len(layers),
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
+    try:
+        if cache_path.suffix == ".gz":
+            handle = gzip.open(temporary_path, "wt", encoding="utf-8")
+        else:
+            handle = temporary_path.open("w", encoding="utf-8")
+        with handle:
+            serialized_metadata = json.dumps(
+                metadata,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            handle.write(serialized_metadata)
+            handle.write("\n")
+            for layer in layers:
+                handle.write(f'{{"layer":{layer.layer},"support_flat":')
+                _write_json_item_array(
+                    handle,
+                    (
+                        str(point[0] * grid_height + point[1])
+                        for point in layer.support
+                    ),
+                )
+                handle.write(',"dimensions_flat":')
+                _write_json_item_array(
+                    handle,
+                    (
+                        f"[{point[0] * grid_height + point[1]},{dimension}]"
+                        for point, dimension in layer.dimensions
+                    ),
+                )
+                handle.write("}\n")
+        os.replace(temporary_path, cache_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _write_json_item_array(handle, items: Iterable[str], chunk_size: int = 8192) -> None:
+    handle.write("[")
+    first_chunk = True
+    chunk: list[str] = []
+    for item in items:
+        chunk.append(item)
+        if len(chunk) == chunk_size:
+            if not first_chunk:
+                handle.write(",")
+            handle.write(",".join(chunk))
+            first_chunk = False
+            chunk.clear()
+    if chunk:
+        if not first_chunk:
+            handle.write(",")
+        handle.write(",".join(chunk))
+    handle.write("]")
+
+
+def _read_layer_support_cache(
+    cache_path: Path,
+    expected_key: Mapping[str, object],
+) -> Optional[
+    tuple[
+        int,
+        tuple[
+            tuple[int, tuple[GridPoint, ...], tuple[tuple[GridPoint, int], ...]],
+            ...,
+        ],
+    ]
+]:
+    if not cache_path.is_file():
+        return None
+    try:
+        if cache_path.suffix == ".gz":
+            handle = gzip.open(cache_path, "rt", encoding="utf-8")
+        else:
+            handle = cache_path.open("r", encoding="utf-8")
+        with handle:
+            metadata = json.loads(handle.readline())
+            if not isinstance(metadata, dict):
+                return None
+            if metadata.get("format") != _LAYER_SUPPORT_CACHE_FORMAT:
+                return None
+            if metadata.get("version") != _LAYER_SUPPORT_CACHE_VERSION:
+                return None
+            if metadata.get("key") != dict(expected_key):
+                return None
+            result_max_layer = int(metadata["result_max_layer"])
+            grid_height = int(metadata["grid_height"])
+            layer_count = int(metadata["layer_count"])
+            if grid_height < 1 or layer_count < 0:
+                return None
+            decoded_layers = []
+            for line in handle:
+                if not line.strip():
+                    continue
+                raw_layer = json.loads(line)
+                if not isinstance(raw_layer, dict):
+                    return None
+                decoded_layers.append(_decode_cached_layer(raw_layer, grid_height))
+        if len(decoded_layers) != layer_count:
+            return None
+        return result_max_layer, tuple(decoded_layers)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _decode_cached_layer(
+    raw_layer: Mapping[str, object],
+    grid_height: int,
+) -> tuple[int, tuple[GridPoint, ...], tuple[tuple[GridPoint, int], ...]]:
+    layer = int(raw_layer["layer"])
+    raw_support = raw_layer["support_flat"]
+    raw_dimensions = raw_layer["dimensions_flat"]
+    if not isinstance(raw_support, list) or not isinstance(raw_dimensions, list):
+        raise ValueError("Invalid layer-support cache payload.")
+    support = tuple(
+        (flat_index // grid_height, flat_index % grid_height)
+        for value in raw_support
+        for flat_index in (int(value),)
+        if flat_index >= 0
+    )
+    if len(support) != len(raw_support):
+        raise ValueError("Invalid layer support in cache payload.")
+    dimensions = tuple(
+        (
+            ((flat_index // grid_height, flat_index % grid_height), int(value[1]))
+            for value in raw_dimensions
+            if isinstance(value, list) and len(value) == 2
+            for flat_index in (int(value[0]),)
+            if flat_index >= 0
+        )
+    )
+    if len(dimensions) != len(raw_dimensions):
+        raise ValueError("Invalid layer dimension in cache payload.")
+    return layer, support, dimensions
+
+
+def _load_socle_layer_support_cache(
+    cache_path: Path,
+    cache_key: Mapping[str, object],
+    copresentation: InjectiveCopresentationData,
+) -> Optional[SocleLayerSupportComputation]:
+    cached = _read_layer_support_cache(cache_path, cache_key)
+    if cached is None:
+        return None
+    result_max_layer, decoded_layers = cached
+    try:
+        layers = tuple(
+            SocleLayerSupport(*decoded_layer)
+            for decoded_layer in decoded_layers
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+    return SocleLayerSupportComputation(
+        copresentation=copresentation,
+        max_layer=result_max_layer,
+        layers=layers,
+        workers_used=0,
+        cache_path=cache_path,
+        loaded_from_cache=True,
+    )
+
+
+def _load_radical_layer_support_cache(
+    cache_path: Path,
+    cache_key: Mapping[str, object],
+    presentation: ProjectivePresentationData,
+) -> Optional[RadicalLayerSupportComputation]:
+    cached = _read_layer_support_cache(cache_path, cache_key)
+    if cached is None:
+        return None
+    result_max_layer, decoded_layers = cached
+    try:
+        layers = tuple(
+            RadicalLayerSupport(*decoded_layer)
+            for decoded_layer in decoded_layers
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+    return RadicalLayerSupportComputation(
+        presentation=presentation,
+        max_layer=result_max_layer,
+        layers=layers,
+        workers_used=0,
+        cache_path=cache_path,
+        loaded_from_cache=True,
+    )
 
 
 def _column_row_masks(columns: Sequence[Sequence[int]]) -> tuple[int, ...]:
