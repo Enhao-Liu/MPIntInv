@@ -196,59 +196,86 @@ input or configuration is recomputed instead of silently loading stale data.
 
 ### Example Timings
 
-The timings below report the total wall-clock time for the complete streaming
-interval multiplicity computation, including optional layer-support filters,
-candidate generation and filtering, automatic formula selection, multiplicity
-evaluation, and writing the nonzero results.  They exclude point-cloud
-conversion, the external `2pac` computation, plotting, and notebook rendering.
-All rows use the resolution/coresolution-based `crt_1` candidate filter from
-Section 3.3 of **[2]**.  The socle-layer and radical-layer filters are optional
-additional filters applied on top of `crt_1`.  Candidates passing all enabled
-filters are streamed directly into the multiplicity formula rather than stored
-as an intermediate candidate collection.
+These benchmarks use commit `8394b46` and were measured on 2026-08-03 with the
+following specification:
 
-The two-circles timings are medians of three runs; the larger chromatic
-four-circles timings are from one exhaustive run per configuration.  The
-measurements were made on 2026-07-11 on a Mac Studio with an Apple M1 Max chip,
-10 CPU cores, 32 GB memory, and macOS 26.4.1.  Automatic mode selected the
-projective formula in every run.
+- MacBook Air with Apple M3, 8 CPU cores (4 performance and 4 efficiency), and
+  16 GB unified memory;
+- macOS 26.6, Python 3.13.10;
+- `criterion="crt1_2d"`, `multiplicity_method="auto"`, 20 auto-selection
+  warm-up candidates, and a 10% timing tolerance;
+- serial layer-support preprocessing (`workers=1`) without cached supports;
+- one multiplicity worker except where the worker count is explicitly varied.
 
-The input sizes are summarized below.  Each support size is the number of
-distinct compressed grades in the corresponding support, not necessarily the
-number of generators when several generators have the same grade.
+The measured wall-clock interval starts before resolution support loading and
+optional layer-support preprocessing.  It includes candidate generation and
+filtering, automatic formula selection, multiplicity evaluation, and writing
+the nonzero results to a temporary file.  It excludes Python import time,
+point-cloud conversion, the external `2pac` computation, plotting, and notebook
+rendering.  All rows use the resolution/coresolution-based `crt_1` candidate
+filter from Section 3.3 of **[2]**.  The socle-layer and radical-layer filters
+are optional additional filters applied on top of `crt_1`; `None` means both
+additional filters are disabled while `crt_1` remains enabled.
+
+Peak memory was measured in separate executions so that monitoring did not
+affect the reported timings.  The reported value is the observed peak aggregate
+resident set size (RSS), sampled every 50 ms with `psutil 7.0.0` by summing the
+parent Python process and all active descendant processes.  It is a measured
+process footprint, not an incremental allocation or a fixed memory limit.  For
+the two-circles single-worker rows, time is the median of three runs and memory
+is the largest peak from three independent processes.  Each chromatic
+single-worker row and every worker-scaling cell use one exhaustive execution.
+
+The benchmark inputs are the projective-resolution and injective-coresolution
+files under `outputs/resolution_computation/` with prefixes
+`two_circles_200pts_knn_function.alpha.scc2020` and
+`chromatic_four_circles_500pts_function.alpha.scc2020`.  Each support size below
+is the number of distinct compressed grades, not necessarily the number of
+generators when several generators have the same grade.
 
 | Data set | Compressed grid | `supp(P_0)` size | `supp(P_1)` size | `supp(Q^0)` size | `supp(Q^1)` size |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Two circles | `643 x 200` | 79 | 79 | 73 | 152 |
 | Chromatic four circles | `1870 x 2` | 409 | 409 | 388 | 625 |
 
-| Data set | Additional filters | Intervals evaluated | Nonzero multiplicities | Total time |
-| --- | --- | ---: | ---: | ---: |
-| Two circles | Socle | 76 | 63 | 4.07s |
-| Two circles | Socle + radical | 70 | 63 | 16.98s |
-| Two circles | None | 153 | 63 | 0.094s |
-| Chromatic four circles | Socle | 7,991 | 393 | 1m30.51s |
-| Chromatic four circles | Socle + radical | 1,530 | 393 | 1m05.78s |
-| Chromatic four circles | None | 333,146 | 393 | 3m50.25s |
+| Data set | Additional filters | Intervals evaluated | Nonzero multiplicities | Total time | Observed peak aggregate RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Two circles | Socle | 76 | 63 | 0.93s | 83.2 MiB |
+| Two circles | Socle + radical | 70 | 63 | 1.49s | 96.7 MiB |
+| Two circles | None | 153 | 63 | 0.036s | 70.3 MiB |
+| Chromatic four circles | Socle | 7,991 | 393 | 15.70s | 118.4 MiB |
+| Chromatic four circles | Socle + radical | 1,530 | 393 | 5.04s | 113.1 MiB |
+| Chromatic four circles | None | 333,146 | 393 | 2m12.27s | 197.0 MiB |
 
-Parallel execution is controlled in
+Automatic mode selected the projective formula in all six single-worker runs.
+All filter configurations for a given data set produced identical nonzero
+interval multiplicities.
+
+Parallel multiplicity evaluation is controlled in
 `interval_multiplicities_computations_filtration_large_grid.ipynb` by
 `MULTIPLICITY_WORKERS`.  Set it to `1` for serial execution or to an integer
 greater than one to request exactly that many processes; MPIntInv does not
 override this choice automatically.  The table below reports total wall-clock
-time from one run per worker count on the same machine.  The saved nonzero
-intervals and multiplicities were identical for every worker count.
+time from one independent run per worker count.  Each worker cell is formatted
+as `wall-clock time / observed peak aggregate RSS`; timing and memory were
+collected in separate executions of the same configuration.
 
 | Data set | Additional filters | 1 worker | 2 workers | 4 workers | 8 workers | Best speedup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Two circles | Socle + radical | 16.56s | 17.33s | 17.76s | 18.63s | 1.00x |
-| Chromatic four circles | Socle + radical | 65.98s | 36.68s | 21.84s | 15.23s | 4.33x |
-| Chromatic four circles | None | 228.21s | 115.74s | 59.02s | 32.55s | 7.01x |
+| Two circles | Socle + radical | 1.49s / 96.2 MiB | 3.86s / 330.3 MiB | 6.13s / 538.7 MiB | 10.66s / 936.5 MiB | 1.00x |
+| Chromatic four circles | Socle + radical | 5.06s / 111.8 MiB | 5.28s / 305.3 MiB | 6.43s / 479.0 MiB | 10.73s / 807.7 MiB | 1.00x |
+| Chromatic four circles | None | 2m15.63s / 242.0 MiB | 1m16.56s / 474.9 MiB | 1m09.73s / 667.1 MiB | 57.72s / 858.9 MiB | 2.35x |
 
-Process startup dominates the small two-circles workload, so one worker is
-faster there.  Larger candidate streams benefit substantially from multiple
-workers.  `MULTIPLICITY_MAX_IN_FLIGHT_TASKS` can optionally bound queued sink
-tasks; its default is twice `MULTIPLICITY_WORKERS`.
+Every worker count produced identical nonzero interval multiplicities.
+Automatic mode selected the injective formula only for the 2-, 4-, and
+8-worker two-circles runs; it selected the projective formula for the other
+runs.  `MULTIPLICITY_MAX_IN_FLIGHT_TASKS` can optionally bound queued sink tasks;
+its default is twice `MULTIPLICITY_WORKERS`.
+
+With the current exact pruning enabled by default, the socle + radical
+workloads are small enough that process startup and coordination outweigh
+parallel execution on this machine.  The unfiltered chromatic workload remains
+large enough to benefit from additional workers.
 
 The following filtration-based invariants are planned future work:
 

@@ -17,10 +17,11 @@ import json
 from multiprocessing import get_context
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from itertools import combinations
+from operator import index as integer_index
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import AbstractSet, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from intappx import (
     get_prop_src_snk_Rfree,
@@ -34,10 +35,24 @@ GridPoint = tuple[int, int]
 PathLike = str | Path
 ZeroPairOracle = Callable[[GridPoint, GridPoint], bool]
 POINT_PATTERN = re.compile(r"\((-?\d+),\s*(-?\d+)\)")
+_EMPTY_GRID_POINTS: frozenset[GridPoint] = frozenset()
 _LAYER_SUPPORT_CACHE_FORMAT = "mpintinv_finite_grid_layer_supports"
 _LAYER_SUPPORT_CACHE_VERSION = 3
 _LAYER_SUPPORT_OUTPUT_DIRECTORY = "finite_grid_layer_supports"
+_SOCLE_CONE_PRUNING_MODES = frozenset({"off", "adaptive", "always"})
+_SOCLE_CONE_POLICY_VERSION = 1
+_SOCLE_CONE_SMALL_COMPLETE_PATHS = 64
+_SOCLE_CONE_LARGE_COMPLETE_PATHS = 100000
+_SOCLE_CONE_MINIMUM_WORK_RATIO = 3
+_ADJACENT_SINK_BRIDGE_POLICY_VERSION = 1
+_SINGLE_SINK_GEOMETRY_POLICY_VERSION = 1
+_SINGLE_SINK_RADICAL_STRIP_POLICY_VERSION = 2
+_MULTI_SINK_GEOMETRY_TRANSITION_POLICY_VERSION = 1
+_MULTI_SINK_RADICAL_STRIP_POLICY_VERSION = 1
+_PROJECTIVE_TOP_TO_SINK_POLICY_VERSION = 2
+_PROJECTIVE_TOP_TO_SINK_CRITERION = "top_quotient_survival_mod_relations"
 
+_PROJECTIVE_TOP_TO_SINK_CACHE_MAX_REFERENCES = 4_000_000
 
 class CandidateParseError(ValueError):
     """Raised when finite-grid resolution txt input cannot be parsed."""
@@ -47,6 +62,29 @@ class CandidateGenerationLimitError(RuntimeError):
     """Raised when candidate generation exceeds an explicit safety limit."""
 
 
+def _normalize_gf2_sparse_rows(
+    rows: Iterable[int],
+    target_size: int,
+    *,
+    column_index: int,
+) -> tuple[int, ...]:
+    """Canonicalize sparse row entries using GF(2) parity, not set union."""
+
+    support: set[int] = set()
+    for raw_row in rows:
+        row = int(raw_row)
+        if row < 0 or row >= target_size:
+            raise ValueError(
+                f"Column {column_index} has row index {row}, "
+                f"outside 0..{target_size - 1}."
+            )
+        if row in support:
+            support.remove(row)
+        else:
+            support.add(row)
+    return tuple(sorted(support))
+
+
 @dataclass
 class CandidateGenerationStats:
     """Mutable counters populated by the lazy candidate generator."""
@@ -54,6 +92,9 @@ class CandidateGenerationStats:
     sink_antichains_visited: int = 0
     conditioned_source_antichains_visited: int = 0
     generated_count: int = 0
+    geometry_rejected_count: int = 0
+    socle_layer_rejected_count: int = 0
+    radical_layer_rejected_count: int = 0
     retained_count: int = 0
 
 
@@ -120,6 +161,7 @@ class _CompactColumnRanges(Sequence[Optional[tuple[int, int]]]):
 
     segments: tuple[tuple[int, int, Optional[tuple[int, int]]], ...]
     width: int
+    _segment_ends: tuple[int, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.width < 0:
@@ -131,6 +173,11 @@ class _CompactColumnRanges(Sequence[Optional[tuple[int, int]]]):
             expected_start = end
         if expected_start != self.width:
             raise ValueError("Compact column-range segments must cover the full width.")
+        object.__setattr__(
+            self,
+            "_segment_ends",
+            tuple(end for _start, end, _value in self.segments),
+        )
 
     def __len__(self) -> int:
         return self.width
@@ -151,13 +198,20 @@ class _CompactColumnRanges(Sequence[Optional[tuple[int, int]]]):
             normalized_index += self.width
         if normalized_index < 0 or normalized_index >= self.width:
             raise IndexError("column range index out of range")
-        for start, end, value in self.segments:
-            if start <= normalized_index < end:
-                return value
-        raise IndexError("column range index out of range")
+        segment_index = bisect_right(self._segment_ends, normalized_index)
+        return self.segments[segment_index][2]
 
     def materialize(self) -> tuple[Optional[tuple[int, int]], ...]:
         return tuple(self)
+
+    def contains(self, point: GridPoint) -> bool:
+        x_coord, y_coord = point
+        if x_coord < 0 or x_coord >= self.width:
+            return False
+        value = self.segments[bisect_right(self._segment_ends, x_coord)][2]
+        if value is None:
+            return False
+        return value[0] <= y_coord <= value[1]
 
 
 @dataclass(frozen=True)
@@ -289,12 +343,11 @@ class ProjectivePresentationData:
             )
         normalized_columns: list[tuple[int, ...]] = []
         for column_index, rows in enumerate(self.matrix_columns, start=1):
-            row_tuple = tuple(sorted(set(int(row) for row in rows)))
-            for row in row_tuple:
-                if row < 0 or row >= len(p0_grades):
-                    raise ValueError(
-                        f"Column {column_index} has row index {row}, outside 0..{len(p0_grades) - 1}."
-                    )
+            row_tuple = _normalize_gf2_sparse_rows(
+                rows,
+                len(p0_grades),
+                column_index=column_index,
+            )
             normalized_columns.append(row_tuple)
         for field_name, grades in (("p1_grades", p1_grades), ("p0_grades", p0_grades)):
             for grade in grades:
@@ -305,6 +358,121 @@ class ProjectivePresentationData:
         object.__setattr__(self, "p1_grades", p1_grades)
         object.__setattr__(self, "p0_grades", p0_grades)
         object.__setattr__(self, "matrix_columns", tuple(normalized_columns))
+
+
+@dataclass(frozen=True)
+class ProjectiveTopToSinkIndex:
+    """Projective associated-top survival masks for conservative source pruning.
+
+    A source bit is set for a sink when the pair is incomparable, or when at
+    least one ``P_0`` generator born exactly at the source survives modulo both
+    ``im(alpha(sink))`` and all ``P_0`` generators born at a strictly smaller
+    grade. Incomparable pairs are deliberately neutral so masks for a
+    multi-sink antichain can be intersected directly.
+    """
+
+    source_points: tuple[GridPoint, ...]
+    sink_points: tuple[GridPoint, ...]
+    compatible_source_masks_by_sink: tuple[int, ...]
+    criterion: str = _PROJECTIVE_TOP_TO_SINK_CRITERION
+    policy_version: int = _PROJECTIVE_TOP_TO_SINK_POLICY_VERSION
+    comparable_pair_count: int = field(init=False)
+    rejected_pair_count: int = field(init=False)
+    mask_sha256: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        source_points = tuple(_as_grid_point(point) for point in self.source_points)
+        sink_points = tuple(_as_grid_point(point) for point in self.sink_points)
+        if source_points != tuple(sorted(set(source_points))):
+            raise ValueError(
+                "Projective top-to-sink source points must be sorted and unique."
+            )
+        if sink_points != tuple(sorted(set(sink_points))):
+            raise ValueError(
+                "Projective top-to-sink sink points must be sorted and unique."
+            )
+        if self.criterion != _PROJECTIVE_TOP_TO_SINK_CRITERION:
+            raise ValueError(
+                "Unknown projective top-to-sink criterion "
+                f"{self.criterion!r}; expected {_PROJECTIVE_TOP_TO_SINK_CRITERION!r}."
+            )
+        if self.policy_version != _PROJECTIVE_TOP_TO_SINK_POLICY_VERSION:
+            raise ValueError(
+                "Unsupported projective top-to-sink policy version "
+                f"{self.policy_version}; expected {_PROJECTIVE_TOP_TO_SINK_POLICY_VERSION}."
+            )
+        if len(self.compatible_source_masks_by_sink) != len(sink_points):
+            raise ValueError(
+                "Projective top-to-sink masks must have one entry per sink point."
+            )
+
+        full_source_mask = (1 << len(source_points)) - 1
+        normalized_masks = []
+        comparable_pair_count = 0
+        rejected_pair_count = 0
+        for sink, raw_mask in zip(
+            sink_points,
+            self.compatible_source_masks_by_sink,
+        ):
+            if isinstance(raw_mask, bool):
+                raise ValueError(
+                    "Projective top-to-sink masks must be integers, not booleans."
+                )
+            try:
+                mask = integer_index(raw_mask)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Projective top-to-sink masks must be integers."
+                ) from exc
+            if mask < 0 or mask & ~full_source_mask:
+                raise ValueError(
+                    "Projective top-to-sink mask has a bit outside source_points."
+                )
+            for source_index, source in enumerate(source_points):
+                if _leq(source, sink):
+                    comparable_pair_count += 1
+                    if not (mask >> source_index) & 1:
+                        rejected_pair_count += 1
+                elif not (mask >> source_index) & 1:
+                    raise ValueError(
+                        "Projective top-to-sink masks must leave incomparable pairs neutral."
+                    )
+            normalized_masks.append(mask)
+
+        digest_payload = {
+            "criterion": self.criterion,
+            "policy_version": self.policy_version,
+            "source_points": [list(point) for point in source_points],
+            "sink_points": [list(point) for point in sink_points],
+            "compatible_source_masks_by_sink": [
+                format(mask, "x") for mask in normalized_masks
+            ],
+        }
+        mask_sha256 = hashlib.sha256(
+            json.dumps(
+                digest_payload,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        object.__setattr__(self, "source_points", source_points)
+        object.__setattr__(self, "sink_points", sink_points)
+        object.__setattr__(
+            self,
+            "compatible_source_masks_by_sink",
+            tuple(normalized_masks),
+        )
+        object.__setattr__(self, "comparable_pair_count", comparable_pair_count)
+        object.__setattr__(self, "rejected_pair_count", rejected_pair_count)
+        object.__setattr__(self, "mask_sha256", mask_sha256)
+
+    def compatible_mask_for_sinks(self, sink_indices: Iterable[int]) -> int:
+        """Return the source mask satisfying every comparable selected pair."""
+
+        compatible_mask = (1 << len(self.source_points)) - 1
+        for sink_index in sink_indices:
+            compatible_mask &= self.compatible_source_masks_by_sink[int(sink_index)]
+        return compatible_mask
 
 
 @dataclass(frozen=True)
@@ -328,12 +496,11 @@ class InjectiveCopresentationData:
             )
         normalized_columns: list[tuple[int, ...]] = []
         for column_index, rows in enumerate(self.matrix_columns, start=1):
-            row_tuple = tuple(sorted(set(int(row) for row in rows)))
-            for row in row_tuple:
-                if row < 0 or row >= len(q1_grades):
-                    raise ValueError(
-                        f"Column {column_index} has row index {row}, outside 0..{len(q1_grades) - 1}."
-                    )
+            row_tuple = _normalize_gf2_sparse_rows(
+                rows,
+                len(q1_grades),
+                column_index=column_index,
+            )
             normalized_columns.append(row_tuple)
         for field_name, grades in (("q0_grades", q0_grades), ("q1_grades", q1_grades)):
             for grade in grades:
@@ -473,7 +640,71 @@ class _ConditionedIntervalSearchContext:
     socle_r: Optional[int]
     radical_supports: Optional[dict[int, set[GridPoint]]]
     radical_r: Optional[int]
-    has_layer_filters: bool
+    layer_filter_schedule: tuple[tuple[int, str, AbstractSet[GridPoint]], ...]
+    top_p1_support: frozenset[GridPoint]
+    soc_q1_support: frozenset[GridPoint]
+    socle_cone_pruning: str
+    adjacent_sink_bridge_pruning: bool
+    single_sink_geometry_pruning: bool
+    single_sink_radical_pruning: bool
+    multi_sink_geometry_pruning: bool
+    multi_sink_radical_pruning: bool
+    projective_top_to_sink_index: Optional[ProjectiveTopToSinkIndex] = None
+
+
+@dataclass(frozen=True)
+class _ConditionedSourceSearch:
+    sinks: tuple[GridPoint, ...]
+    sink_corners: tuple[GridPoint, ...]
+    sink_end_breakpoints: tuple[int, ...]
+    sink_upper_suffix: tuple[int, ...]
+    full_sink_mask: int
+    full_requirement_mask: int
+    active_source_indices: frozenset[int]
+    source_coverage: tuple[int, ...]
+    active_successors: tuple[tuple[int, ...], ...]
+    reachable_coverage: tuple[int, ...]
+    start_indices: tuple[int, ...]
+    completion_indices: frozenset[int]
+    socle_filter_prevalidated: bool = False
+    socle_cone_pruned: bool = False
+    socle_cone_decision: str = "off"
+    socle_cone_complete_path_count: int = 0
+    socle_cone_complete_path_count_capped: bool = False
+    socle_cone_scanned_cells: int = 0
+    socle_cone_active_before: int = 0
+
+
+@dataclass(frozen=True)
+class _ConditionedCandidateGeometry:
+    summary: _CompactColumnRangeSummary
+    source_corners: tuple[GridPoint, ...]
+    proper_sources: tuple[GridPoint, ...]
+    sink_corners: tuple[GridPoint, ...]
+    proper_sinks: tuple[GridPoint, ...]
+
+
+@dataclass(frozen=True)
+class _SourcePrefixComponent:
+    indices: tuple[int, ...]
+    include_descendants: bool = True
+
+
+@dataclass(frozen=True)
+class _SingleSinkSurvivorRefinementPlan:
+    """Exact physical refinements that preserve every logical DFS task."""
+
+    physical_groups_by_logical_task: tuple[
+        tuple[tuple[_SourcePrefixComponent, ...], ...],
+        ...,
+    ]
+    logical_survivor_weights: tuple[int, ...]
+    target_survivor_weight: int
+    memo_entry_count: int
+
+
+class _SingleSinkSurvivorMemoLimitExceeded(RuntimeError):
+    """Internal signal that exact survivor planning must fall back atomically."""
 
 
 @dataclass(frozen=True)
@@ -1186,6 +1417,13 @@ def iter_intervals_from_supports(
     socle_filter_r: Optional[int] = None,
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
     radical_filter_r: Optional[int] = None,
+    socle_cone_pruning: str = "adaptive",
+    adjacent_sink_bridge_pruning: bool = True,
+    single_sink_geometry_pruning: bool = True,
+    single_sink_radical_pruning: bool = True,
+    multi_sink_geometry_pruning: bool = True,
+    multi_sink_radical_pruning: bool = True,
+    projective_top_to_sink_index: Optional[ProjectiveTopToSinkIndex] = None,
     stats: Optional[CandidateGenerationStats] = None,
     progress_callback: Optional[Callable[[CandidateGenerationStats], None]] = None,
     progress_every: int = 100000,
@@ -1210,6 +1448,13 @@ def iter_intervals_from_supports(
         socle_filter_r=socle_filter_r,
         radical_layer_supports=radical_layer_supports,
         radical_filter_r=radical_filter_r,
+        socle_cone_pruning=socle_cone_pruning,
+        adjacent_sink_bridge_pruning=adjacent_sink_bridge_pruning,
+        single_sink_geometry_pruning=single_sink_geometry_pruning,
+        single_sink_radical_pruning=single_sink_radical_pruning,
+        multi_sink_geometry_pruning=multi_sink_geometry_pruning,
+        multi_sink_radical_pruning=multi_sink_radical_pruning,
+        projective_top_to_sink_index=projective_top_to_sink_index,
         stats=generation_stats,
         progress_callback=progress_callback,
         progress_every=progress_every,
@@ -1227,6 +1472,13 @@ def enumerate_intervals_from_supports(
     socle_filter_r: Optional[int] = None,
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
     radical_filter_r: Optional[int] = None,
+    socle_cone_pruning: str = "adaptive",
+    adjacent_sink_bridge_pruning: bool = True,
+    single_sink_geometry_pruning: bool = True,
+    single_sink_radical_pruning: bool = True,
+    multi_sink_geometry_pruning: bool = True,
+    multi_sink_radical_pruning: bool = True,
+    projective_top_to_sink_index: Optional[ProjectiveTopToSinkIndex] = None,
 ) -> list[IntervalCandidate]:
     """Generate and filter intervals from P0-source and Q0-sink supports."""
 
@@ -1240,6 +1492,13 @@ def enumerate_intervals_from_supports(
         socle_filter_r=socle_filter_r,
         radical_layer_supports=radical_layer_supports,
         radical_filter_r=radical_filter_r,
+        socle_cone_pruning=socle_cone_pruning,
+        adjacent_sink_bridge_pruning=adjacent_sink_bridge_pruning,
+        single_sink_geometry_pruning=single_sink_geometry_pruning,
+        single_sink_radical_pruning=single_sink_radical_pruning,
+        multi_sink_geometry_pruning=multi_sink_geometry_pruning,
+        multi_sink_radical_pruning=multi_sink_radical_pruning,
+        projective_top_to_sink_index=projective_top_to_sink_index,
     )
     return candidates
 
@@ -1259,6 +1518,12 @@ def compute_interval_candidates(
     socle_filter_r: Optional[int] = None,
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
     radical_filter_r: Optional[int] = None,
+    socle_cone_pruning: str = "adaptive",
+    adjacent_sink_bridge_pruning: bool = True,
+    single_sink_geometry_pruning: bool = True,
+    single_sink_radical_pruning: bool = True,
+    multi_sink_geometry_pruning: bool = True,
+    multi_sink_radical_pruning: bool = True,
 ) -> IntervalCandidateComputation:
     """Compute interval candidates and optionally write a txt report."""
 
@@ -1274,6 +1539,12 @@ def compute_interval_candidates(
             socle_filter_r=socle_filter_r,
             radical_layer_supports=radical_layer_supports,
             radical_filter_r=radical_filter_r,
+            socle_cone_pruning=socle_cone_pruning,
+            adjacent_sink_bridge_pruning=adjacent_sink_bridge_pruning,
+            single_sink_geometry_pruning=single_sink_geometry_pruning,
+            single_sink_radical_pruning=single_sink_radical_pruning,
+            multi_sink_geometry_pruning=multi_sink_geometry_pruning,
+            multi_sink_radical_pruning=multi_sink_radical_pruning,
         )
     elif generation_mode == "rectangles":
         rectangles = enumerate_rectangular_intervals(support_data.bounds)
@@ -1834,11 +2105,21 @@ def _prepare_conditioned_interval_search(
     socle_filter_r: Optional[int],
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
     radical_filter_r: Optional[int],
+    socle_cone_pruning: str = "adaptive",
+    adjacent_sink_bridge_pruning: bool = True,
+    single_sink_geometry_pruning: bool = True,
+    single_sink_radical_pruning: bool = True,
+    multi_sink_geometry_pruning: bool = True,
+    multi_sink_radical_pruning: bool = True,
+    projective_top_to_sink_index: Optional[ProjectiveTopToSinkIndex] = None,
 ) -> _ConditionedIntervalSearchContext:
     if bounds != support_data.bounds:
         raise ValueError(f"bounds {bounds} do not match support data bounds {support_data.bounds}.")
     if criterion not in {"crt0", "crt1", "crt1_2d"}:
         raise ValueError(f"Unknown criterion: {criterion!r}.")
+    normalized_socle_cone_pruning = _normalize_socle_cone_pruning(
+        socle_cone_pruning
+    )
 
     normalized_socle_supports, effective_socle_r = _normalize_optional_socle_filter(
         socle_layer_supports,
@@ -1848,12 +2129,6 @@ def _prepare_conditioned_interval_search(
         radical_layer_supports,
         radical_filter_r,
     )
-    has_layer_filters = (
-        normalized_socle_supports is not None and effective_socle_r is not None
-    ) or (
-        normalized_radical_supports is not None and effective_radical_r is not None
-    )
-
     use_adjacent_criterion = criterion in {"crt1", "crt1_2d"}
     source_dag = _build_source_antichain_dag(
         support_data.top_p0_support,
@@ -1863,6 +2138,15 @@ def _prepare_conditioned_interval_search(
         support_data.soc_q0_support,
         support_data.soc_q1_support if use_adjacent_criterion else None,
     )
+    if projective_top_to_sink_index is not None:
+        if projective_top_to_sink_index.source_points != source_dag.points:
+            raise ValueError(
+                "Projective top-to-sink source points do not match the source DAG."
+            )
+        if projective_top_to_sink_index.sink_points != sink_dag.points:
+            raise ValueError(
+                "Projective top-to-sink sink points do not match the sink DAG."
+            )
     source_predecessors_by_sink = tuple(
         tuple(
             source_index
@@ -1888,7 +2172,21 @@ def _prepare_conditioned_interval_search(
         socle_r=effective_socle_r,
         radical_supports=normalized_radical_supports,
         radical_r=effective_radical_r,
-        has_layer_filters=has_layer_filters,
+        layer_filter_schedule=_build_layer_filter_schedule(
+            normalized_socle_supports,
+            effective_socle_r,
+            normalized_radical_supports,
+            effective_radical_r,
+        ),
+        top_p1_support=frozenset(support_data.top_p1_support),
+        soc_q1_support=frozenset(support_data.soc_q1_support),
+        socle_cone_pruning=normalized_socle_cone_pruning,
+        adjacent_sink_bridge_pruning=bool(adjacent_sink_bridge_pruning),
+        single_sink_geometry_pruning=bool(single_sink_geometry_pruning),
+        single_sink_radical_pruning=bool(single_sink_radical_pruning),
+        multi_sink_geometry_pruning=bool(multi_sink_geometry_pruning),
+        multi_sink_radical_pruning=bool(multi_sink_radical_pruning),
+        projective_top_to_sink_index=projective_top_to_sink_index,
     )
 
 
@@ -1901,49 +2199,495 @@ def _iter_conditioned_sink_antichains(
     )
 
 
+def _passes_single_sink_radical_finalized_strip(
+    sources: Sequence[GridPoint],
+    x_start: int,
+    x_end: int,
+    y_end: int,
+    module_radical_layer_supports: Mapping[int, AbstractSet[GridPoint]],
+    r: int,
+) -> bool:
+    """Check one finalized strip with a linear sweep over its grid points.
+
+    Source paths have increasing x and decreasing y.  Throughout
+    ``[x_start, x_end)`` every parent source has x-coordinate at most the
+    current point, while eligibility changes only when the sweep reaches its
+    y-coordinate.  Radical depth is the maximum source-to-point distance, so
+    it equals ``x + y - min(source_x + source_y)`` over eligible parents.
+    """
+
+    if r < 1 or not sources or x_start >= x_end:
+        return True
+    source_offset = len(sources) - 1
+    minimum_source_sum: Optional[int] = None
+    for y_coord in range(sources[-1][1], y_end + 1):
+        while source_offset >= 0 and sources[source_offset][1] <= y_coord:
+            source_x, source_y = sources[source_offset]
+            source_sum = source_x + source_y
+            minimum_source_sum = (
+                source_sum
+                if minimum_source_sum is None
+                else min(minimum_source_sum, source_sum)
+            )
+            source_offset -= 1
+        if minimum_source_sum is None:
+            continue
+        for x_coord in range(x_start, x_end):
+            depth = x_coord + y_coord - minimum_source_sum
+            if depth >= r:
+                break
+            if (x_coord, y_coord) not in module_radical_layer_supports.get(
+                depth + 1,
+                _EMPTY_GRID_POINTS,
+            ):
+                return False
+    return True
+
+
+def _single_sink_radical_transition_guard(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> Optional[Callable[[tuple[int, ...], int], bool]]:
+    """Return an exact guard for radical-invalid finalized source strips.
+
+    Appending a source with x-coordinate ``b`` permanently finalizes the
+    preceding strip ending at ``b - 1``.  No later source can lie below a point
+    in that strip, so a radical-layer failure there can never be repaired by a
+    descendant path.  The terminal strip is deliberately left to the normal
+    candidate filter because a later source can change its radical depths.
+    """
+
+    if (
+        not context.single_sink_radical_pruning
+        or len(search.sinks) != 1
+        or context.radical_supports is None
+        or context.radical_r is None
+        or context.radical_r < 1
+    ):
+        return None
+
+    sink = search.sinks[0]
+    width = context.bounds.max_grade[0] + 1
+    grid_point_count = width * (context.bounds.max_grade[1] + 1)
+    if all(
+        len(context.radical_supports.get(layer, _EMPTY_GRID_POINTS))
+        >= grid_point_count
+        for layer in range(1, context.radical_r + 1)
+    ):
+        return None
+
+    points = context.source_dag.points
+
+    def transition_accepts(
+        parent_path: tuple[int, ...],
+        child_index: int,
+    ) -> bool:
+        if not parent_path:
+            return True
+        parent_sources = tuple(points[index] for index in parent_path)
+        last_source = parent_sources[-1]
+        child_source = points[child_index]
+        x_start = last_source[0]
+        x_end = child_source[0]
+        if not (
+            x_start < x_end
+            and last_source[1] > child_source[1]
+            and x_end <= sink[0]
+        ):
+            return False
+
+        accepted = _passes_single_sink_radical_finalized_strip(
+            parent_sources,
+            x_start,
+            x_end,
+            sink[1],
+            context.radical_supports,
+            context.radical_r,
+        )
+        return accepted
+
+    return transition_accepts
+
+
+def _fixed_sink_upper_envelope(
+    search: _ConditionedSourceSearch,
+    width: int,
+) -> tuple[Optional[int], ...]:
+    """Return the fixed upper staircase determined by a sink antichain."""
+
+    upper_by_x: list[Optional[int]] = [None] * width
+    sink_offset = 0
+    for x_coord in range(width):
+        while (
+            sink_offset < len(search.sinks)
+            and search.sinks[sink_offset][0] < x_coord
+        ):
+            sink_offset += 1
+        if sink_offset < len(search.sinks):
+            upper_by_x[x_coord] = search.sink_upper_suffix[sink_offset]
+    return tuple(upper_by_x)
+
+
+def _passes_multi_sink_radical_finalized_strip(
+    sources: Sequence[GridPoint],
+    x_start: int,
+    x_end: int,
+    upper_by_x: Sequence[Optional[int]],
+    module_radical_layer_supports: Mapping[int, AbstractSet[GridPoint]],
+    r: int,
+) -> bool:
+    """Check one finalized strip below a fixed sink staircase exactly.
+
+    When a child source has x-coordinate ``x_end``, later sources all have
+    x-coordinate at least ``x_end``.  They therefore cannot be below any point
+    in ``[x_start, x_end)``, so neither membership in the interval nor radical
+    depth on this strip can change below a descendant path.  For an eligible
+    parent source ``a``, the distance is ``x + y - (a_x + a_y)``; taking the
+    maximum distance is consequently the same as taking the minimum eligible
+    source-coordinate sum.
+    """
+
+    if r < 1 or not sources or x_start >= x_end:
+        return True
+    if x_start < 0 or x_end > len(upper_by_x):
+        return False
+
+    strip_upper = upper_by_x[x_start]
+    if strip_upper is None or strip_upper < sources[-1][1]:
+        return True
+
+    source_offset = len(sources) - 1
+    minimum_source_sum: Optional[int] = None
+    for y_coord in range(sources[-1][1], strip_upper + 1):
+        while source_offset >= 0 and sources[source_offset][1] <= y_coord:
+            source_x, source_y = sources[source_offset]
+            source_sum = source_x + source_y
+            minimum_source_sum = (
+                source_sum
+                if minimum_source_sum is None
+                else min(minimum_source_sum, source_sum)
+            )
+            source_offset -= 1
+        if minimum_source_sum is None:
+            continue
+        # At x_start this is the smallest depth in the remaining strip.
+        # As y grows, the eligible minimum source sum can only decrease, so
+        # once this depth reaches r no later point has a checked layer < r.
+        if x_start + y_coord - minimum_source_sum >= r:
+            break
+        for x_coord in range(x_start, x_end):
+            upper_y = upper_by_x[x_coord]
+            # The sink upper envelope is nonincreasing in x.
+            if upper_y is None or y_coord > upper_y:
+                break
+            depth = x_coord + y_coord - minimum_source_sum
+            if depth >= r:
+                break
+            if (x_coord, y_coord) not in module_radical_layer_supports.get(
+                depth + 1,
+                _EMPTY_GRID_POINTS,
+            ):
+                return False
+    return True
+
+
+def _multi_sink_radical_transition_guard(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> Optional[Callable[[tuple[int, ...], int], bool]]:
+    """Return an exact radical guard for finalized multi-sink strips."""
+
+    if (
+        not context.multi_sink_radical_pruning
+        or len(search.sinks) < 2
+        or context.radical_supports is None
+        or context.radical_r is None
+        or context.radical_r < 1
+    ):
+        return None
+
+    width = context.bounds.max_grade[0] + 1
+    grid_point_count = width * (context.bounds.max_grade[1] + 1)
+    if all(
+        len(context.radical_supports.get(layer, _EMPTY_GRID_POINTS))
+        >= grid_point_count
+        for layer in range(1, context.radical_r + 1)
+    ):
+        return None
+
+    points = context.source_dag.points
+    upper_by_x = _fixed_sink_upper_envelope(search, width)
+
+    def transition_accepts(
+        parent_path: tuple[int, ...],
+        child_index: int,
+    ) -> bool:
+        if not parent_path:
+            return True
+        parent_sources = tuple(points[index] for index in parent_path)
+        last_source = parent_sources[-1]
+        child_source = points[child_index]
+        x_start = last_source[0]
+        x_end = child_source[0]
+        if not (
+            x_start < x_end
+            and last_source[1] > child_source[1]
+            and x_end <= width
+        ):
+            return False
+        return _passes_multi_sink_radical_finalized_strip(
+            parent_sources,
+            x_start,
+            x_end,
+            upper_by_x,
+            context.radical_supports,
+            context.radical_r,
+        )
+
+    return transition_accepts
+
+
+def _multi_sink_fixed_proper_sources_pass(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> bool:
+    """Check proper sources at the fixed internal sink-staircase drops."""
+
+    return all(
+        (left_sink[0] + 1, right_sink[1] + 1) in context.top_p1_support
+        for left_sink, right_sink in zip(search.sinks, search.sinks[1:])
+    )
+
+
+def _multi_sink_geometry_start_allowed(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+    source: GridPoint,
+) -> bool:
+    """Check the two proper extrema fixed by the first source."""
+
+    source_x, _source_y = source
+    first_sink = search.sinks[0]
+    _max_x, max_y = context.bounds.max_grade
+    return (
+        _multi_sink_fixed_proper_sources_pass(context, search)
+        and (
+            first_sink[1] >= max_y
+            or (source_x, first_sink[1] + 1) in context.top_p1_support
+        )
+        and (
+            source_x <= 0
+            or (source_x - 1, first_sink[1]) in context.soc_q1_support
+        )
+    )
+
+
+def _multi_sink_geometry_terminal_allowed(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+    source: GridPoint,
+) -> bool:
+    """Check terminal proper extrema without pruning source descendants."""
+
+    last_sink = search.sinks[-1]
+    max_x, _max_y = context.bounds.max_grade
+    return (
+        (
+            last_sink[0] >= max_x
+            or (last_sink[0] + 1, source[1]) in context.top_p1_support
+        )
+        and (
+            source[1] <= 0
+            or (last_sink[0], source[1] - 1) in context.soc_q1_support
+        )
+    )
+
+
+def _multi_sink_geometry_edge_allowed(
+    context: _ConditionedIntervalSearchContext,
+    upper_by_x: Sequence[Optional[int]],
+    left_source: GridPoint,
+    right_source: GridPoint,
+) -> bool:
+    """Check the connected strip and proper sink finalized by one edge."""
+
+    finalized_x = right_source[0] - 1
+    if finalized_x < 0 or finalized_x >= len(upper_by_x):
+        return False
+    upper_y = upper_by_x[finalized_x]
+    return (
+        upper_y is not None
+        and left_source[1] <= upper_y
+        and (
+            left_source[1] <= 0
+            or (finalized_x, left_source[1] - 1) in context.soc_q1_support
+        )
+    )
+
+
+def _multi_sink_geometry_transition_guard(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> Optional[Callable[[tuple[int, ...], int], bool]]:
+    """Move immutable multi-sink CRT1 geometry failures into source DFS.
+
+    For every canonical connected 2D interval, its proper sinks decompose into
+    a left boundary, one point ``(right_x - 1, left_y - 1)`` for each adjacent
+    source pair, and a terminal right boundary.  Appending the right source
+    permanently finalizes the middle point and all columns to its left.  The
+    terminal boundary is intentionally checked only when that path is yielded,
+    because a later source replaces it.
+    """
+
+    if (
+        not context.multi_sink_geometry_pruning
+        or context.criterion not in {"crt1", "crt1_2d"}
+        or len(search.sinks) < 2
+    ):
+        return None
+
+    points = context.source_dag.points
+    width = context.bounds.max_grade[0] + 1
+    upper_by_x = _fixed_sink_upper_envelope(search, width)
+    start_allowed = tuple(
+        _multi_sink_geometry_start_allowed(context, search, source)
+        for source in points
+    )
+    terminal_allowed = tuple(
+        _multi_sink_geometry_terminal_allowed(context, search, source)
+        for source in points
+    )
+    can_reach_valid_terminal = [False] * len(points)
+    for source_index in range(len(points) - 1, -1, -1):
+        if source_index not in search.active_source_indices:
+            continue
+        source = points[source_index]
+        can_reach_valid_terminal[source_index] = (
+            terminal_allowed[source_index]
+            or any(
+                can_reach_valid_terminal[next_index]
+                and _multi_sink_geometry_edge_allowed(
+                    context,
+                    upper_by_x,
+                    source,
+                    points[next_index],
+                )
+                for next_index in search.active_successors[source_index]
+            )
+        )
+
+    def transition_accepts(
+        parent_path: tuple[int, ...],
+        child_index: int,
+    ) -> bool:
+        if not parent_path:
+            return True
+        if not start_allowed[parent_path[0]]:
+            return False
+        left_source = points[parent_path[-1]]
+        right_source = points[child_index]
+        if not can_reach_valid_terminal[child_index]:
+            return False
+        return _multi_sink_geometry_edge_allowed(
+            context,
+            upper_by_x,
+            left_source,
+            right_source,
+        )
+
+    return transition_accepts
+
+
+def _multi_sink_geometry_yield_allowed(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+    sources: Sequence[GridPoint],
+) -> bool:
+    """Reject only the current yield for a replaceable terminal boundary."""
+
+    if (
+        not context.multi_sink_geometry_pruning
+        or context.criterion not in {"crt1", "crt1_2d"}
+        or len(search.sinks) < 2
+    ):
+        return True
+    return (
+        bool(sources)
+        and _multi_sink_geometry_start_allowed(context, search, sources[0])
+        and _multi_sink_geometry_terminal_allowed(context, search, sources[-1])
+    )
+
+
+def _combine_transition_guards(
+    *guards: Optional[Callable[[tuple[int, ...], int], bool]],
+) -> Optional[Callable[[tuple[int, ...], int], bool]]:
+    active_guards = tuple(guard for guard in guards if guard is not None)
+    if not active_guards:
+        return None
+    if len(active_guards) == 1:
+        return active_guards[0]
+
+    def transition_accepts(parent_path: tuple[int, ...], child_index: int) -> bool:
+        return all(guard(parent_path, child_index) for guard in active_guards)
+
+    return transition_accepts
+
+
 def _iter_intervals_for_sink_antichain(
     context: _ConditionedIntervalSearchContext,
     sink_indices: tuple[int, ...],
     *,
+    source_start_indices: Optional[Iterable[int]] = None,
+    source_prefix_components: Optional[Sequence[_SourcePrefixComponent]] = None,
+    active_source_indices_override: Optional[Iterable[int]] = None,
+    socle_filter_prevalidated: bool = False,
     max_antichains: Optional[int],
     max_candidates: Optional[int],
     stats: CandidateGenerationStats,
     progress_callback: Optional[Callable[[CandidateGenerationStats], None]] = None,
     progress_every: int = 100000,
 ) -> Iterator[IntervalCandidate]:
-    sinks = tuple(context.sink_dag.points[index] for index in sink_indices)
-    full_sink_mask = (1 << len(sinks)) - 1
-    raw_source_coverage: dict[int, int] = {}
-    for sink_offset, sink_index in enumerate(sink_indices):
-        sink_bit = 1 << sink_offset
-        for source_index in context.source_predecessors_by_sink[sink_index]:
-            raw_source_coverage[source_index] = raw_source_coverage.get(source_index, 0) | sink_bit
-
-    source_coverage: dict[int, int] = {}
-    active_source_indices = set()
-    all_coverage = 0
-    for source_index, coverage in raw_source_coverage.items():
-        source = context.source_dag.points[source_index]
-        if not _source_point_passes_socle_filter(
-            source,
-            sinks,
-            context.socle_supports,
-            context.socle_r,
-        ):
-            continue
-        active_source_indices.add(source_index)
-        source_coverage[source_index] = coverage
-        all_coverage |= coverage
-
-    if all_coverage != full_sink_mask:
+    if source_start_indices is not None and source_prefix_components is not None:
+        raise ValueError("Specify source_start_indices or source_prefix_components, not both.")
+    search = _prepare_conditioned_source_search(
+        context,
+        sink_indices,
+        active_source_indices_override=active_source_indices_override,
+        socle_filter_prevalidated=socle_filter_prevalidated,
+    )
+    if search is None:
         return
+    sinks = search.sinks
+    selected_start_indices: Optional[tuple[int, ...]] = search.start_indices
+    if source_start_indices is not None:
+        requested_starts = frozenset(int(index) for index in source_start_indices)
+        selected_start_indices = tuple(
+            index for index in search.start_indices if index in requested_starts
+        )
+        if not selected_start_indices:
+            return
+    transition_accepts = _combine_transition_guards(
+        _multi_sink_geometry_transition_guard(context, search),
+        _single_sink_radical_transition_guard(context, search),
+        _multi_sink_radical_transition_guard(context, search),
+    )
 
     source_antichains_for_sinks = 0
     for source_indices, coverage in _iter_antichain_paths_with_coverage(
         context.source_dag,
-        frozenset(active_source_indices),
-        source_coverage,
-        full_sink_mask,
+        search.active_source_indices,
+        search.source_coverage,
+        search.full_requirement_mask,
+        start_indices=(
+            None
+            if source_prefix_components is not None
+            else selected_start_indices
+        ),
+        prefix_components=source_prefix_components,
+        active_successors=search.active_successors,
+        reachable_coverage=search.reachable_coverage,
+        completion_indices=search.completion_indices,
+        transition_accepts=transition_accepts,
     ):
         source_antichains_for_sinks += 1
         stats.conditioned_source_antichains_visited += 1
@@ -1957,7 +2701,7 @@ def _iter_intervals_for_sink_antichain(
                 "Conditioned source antichain generation exceeded "
                 f"max_antichains={max_antichains} for sinks={_format_points(sinks)}."
             )
-        if coverage != full_sink_mask:
+        if coverage != search.full_requirement_mask:
             continue
 
         sources = tuple(context.source_dag.points[index] for index in source_indices)
@@ -1967,26 +2711,22 @@ def _iter_intervals_for_sink_antichain(
                 f"Candidate generation exceeded max_candidates={max_candidates}."
             )
 
-        summary = _compact_interval_column_range_summary(sources, sinks, context.bounds)
-        if summary is None:
-            continue
-        if not summary.connected or summary.sources != sources or summary.sinks != sinks:
+        if not _multi_sink_geometry_yield_allowed(context, search, sources):
+            stats.geometry_rejected_count += 1
             continue
 
-        criterion_data = _extrema_criterion_data_if_passes(
+        geometry = _conditioned_candidate_geometry_if_passes(
             sources,
-            sinks,
-            context.bounds,
-            context.support_data,
-            context.criterion,
+            search,
+            context,
         )
-        if criterion_data is None:
+        if geometry is None:
+            stats.geometry_rejected_count += 1
             continue
+        summary = geometry.summary
 
-        filter_column_ranges: Sequence[Optional[tuple[int, int]]] = (
-            summary.materialize() if context.has_layer_filters else summary.compact_ranges()
-        )
-        if not _passes_layer_filters_from_ranges(
+        filter_column_ranges: Sequence[Optional[tuple[int, int]]] = summary.compact_ranges()
+        filter_failure = _first_failed_layer_filter_from_ranges(
             sources,
             sinks,
             filter_column_ranges,
@@ -1994,25 +2734,1610 @@ def _iter_intervals_for_sink_antichain(
             context.socle_r,
             context.radical_supports,
             context.radical_r,
-        ):
+            filter_schedule=context.layer_filter_schedule,
+        )
+        if filter_failure is not None:
+            if filter_failure == "socle":
+                stats.socle_layer_rejected_count += 1
+            else:
+                stats.radical_layer_rejected_count += 1
             continue
 
-        source_corners, proper_sources, sink_corners, proper_sinks = criterion_data
         stats.retained_count += 1
-        column_ranges = (
-            summary.compact_ranges() if context.has_layer_filters else filter_column_ranges
-        )
         yield IntervalCandidate(
             interval=Interval(sources, sinks),
             src=sources,
             snk=sinks,
-            src_1_circ=source_corners,
-            src_uuset=proper_sources,
-            snk_1_circ=sink_corners,
-            snk_ddset=proper_sinks,
-            column_ranges=column_ranges,
+            src_1_circ=geometry.source_corners,
+            src_uuset=geometry.proper_sources,
+            snk_1_circ=geometry.sink_corners,
+            snk_ddset=geometry.proper_sinks,
+            column_ranges=filter_column_ranges,
             points=None,
         )
+
+
+def _prepare_conditioned_source_search(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+    *,
+    active_source_indices_override: Optional[Iterable[int]] = None,
+    socle_filter_prevalidated: bool = False,
+) -> Optional[_ConditionedSourceSearch]:
+    sinks = tuple(context.sink_dag.points[index] for index in sink_indices)
+    full_sink_mask = (1 << len(sinks)) - 1
+    sink_end_breakpoints = tuple(
+        sorted(
+            {
+                sink_x + 1
+                for sink_x, _sink_y in sinks
+                if sink_x + 1 <= context.bounds.max_grade[0] + 1
+            }
+        )
+    )
+    sink_upper_suffix_list = [0] * len(sinks)
+    suffix_max: Optional[int] = None
+    for sink_offset in range(len(sinks) - 1, -1, -1):
+        sink_y = sinks[sink_offset][1]
+        suffix_max = sink_y if suffix_max is None else max(suffix_max, sink_y)
+        sink_upper_suffix_list[sink_offset] = suffix_max
+    raw_source_coverage: dict[int, int] = {}
+    for sink_offset, sink_index in enumerate(sink_indices):
+        sink_bit = 1 << sink_offset
+        for source_index in context.source_predecessors_by_sink[sink_index]:
+            raw_source_coverage[source_index] = raw_source_coverage.get(source_index, 0) | sink_bit
+
+    compatible_source_mask = (
+        (1 << len(context.source_dag.points)) - 1
+        if context.projective_top_to_sink_index is None
+        else context.projective_top_to_sink_index.compatible_mask_for_sinks(sink_indices)
+    )
+    source_coverage = [0] * len(context.source_dag.points)
+    active_source_indices = set()
+    all_coverage = 0
+    for source_index, coverage in raw_source_coverage.items():
+        if not (compatible_source_mask >> source_index) & 1:
+            continue
+        source = context.source_dag.points[source_index]
+        if not _source_point_passes_socle_filter(
+            source,
+            sinks,
+            context.socle_supports,
+            context.socle_r,
+        ):
+            continue
+        active_source_indices.add(source_index)
+        source_coverage[source_index] = coverage
+        all_coverage |= coverage
+
+    if all_coverage != full_sink_mask:
+        return None
+
+    frozen_active_indices = frozenset(active_source_indices)
+    active_successors = tuple(
+        tuple(
+            next_index
+            for next_index in successors
+            if next_index in frozen_active_indices
+        )
+        for successors in context.source_dag.successors
+    )
+    source_coverage_tuple = tuple(source_coverage)
+    reachable_coverage = _reachable_coverage_masks(
+        context.source_dag,
+        frozen_active_indices,
+        source_coverage_tuple,
+        active_successors=active_successors,
+    )
+    start_indices = tuple(
+        index
+        for index in sorted(frozen_active_indices)
+        if reachable_coverage[index] == full_sink_mask
+    )
+    search = _ConditionedSourceSearch(
+        sinks=sinks,
+        sink_corners=_adjacent_sink_meets(sinks),
+        sink_end_breakpoints=sink_end_breakpoints,
+        sink_upper_suffix=tuple(sink_upper_suffix_list),
+        full_sink_mask=full_sink_mask,
+        full_requirement_mask=full_sink_mask,
+        active_source_indices=frozen_active_indices,
+        source_coverage=source_coverage_tuple,
+        active_successors=active_successors,
+        reachable_coverage=reachable_coverage,
+        start_indices=start_indices,
+        completion_indices=frozen_active_indices,
+        socle_cone_active_before=len(frozen_active_indices),
+    )
+    if active_source_indices_override is not None:
+        requested_indices = frozenset(
+            int(index) for index in active_source_indices_override
+        )
+        if not requested_indices.issubset(search.active_source_indices):
+            raise ValueError(
+                "active_source_indices_override contains a source that is not "
+                "active for this sink antichain."
+            )
+        restricted_search = _restrict_conditioned_source_search(
+            context,
+            search,
+            requested_indices,
+            socle_filter_prevalidated=socle_filter_prevalidated,
+            socle_cone_pruned=(requested_indices != search.active_source_indices),
+            socle_cone_decision="override",
+        )
+        return _finalize_conditioned_source_search(context, restricted_search)
+    adapted_search = _adapt_conditioned_source_search(context, search)
+    return _finalize_conditioned_source_search(context, adapted_search)
+
+
+def _add_adjacent_sink_bridge_requirements(
+    context: _ConditionedIntervalSearchContext,
+    search: Optional[_ConditionedSourceSearch],
+) -> Optional[_ConditionedSourceSearch]:
+    """Add the exact connectivity requirements for adjacent sink pairs.
+
+    For adjacent sinks ``s_i`` and ``s_(i+1)``, a canonical 2D interval is
+    connected exactly when at least one selected source lies below their meet.
+    One extra coverage bit per adjacent pair lets the existing reachability DP
+    reject an impossible sink before DFS and prune prefixes that cannot obtain
+    a still-missing bridge.
+    """
+
+    if (
+        search is None
+        or not context.adjacent_sink_bridge_pruning
+        or len(search.sinks) < 2
+    ):
+        return search
+
+    sink_count = len(search.sinks)
+    full_requirement_mask = (1 << (2 * sink_count - 1)) - 1
+    source_requirements = list(search.source_coverage)
+    all_requirements = 0
+    adjacent_sink_mask = (1 << (sink_count - 1)) - 1
+    for source_index in search.active_source_indices:
+        sink_coverage = source_requirements[source_index]
+        adjacent_pairs = (
+            sink_coverage & (sink_coverage >> 1) & adjacent_sink_mask
+        )
+        requirements = sink_coverage | (adjacent_pairs << sink_count)
+        source_requirements[source_index] = requirements
+        all_requirements |= requirements
+
+    if all_requirements != full_requirement_mask:
+        return None
+
+    source_requirement_tuple = tuple(source_requirements)
+    reachable_requirements = _reachable_coverage_masks(
+        context.source_dag,
+        search.active_source_indices,
+        source_requirement_tuple,
+        active_successors=search.active_successors,
+    )
+    start_indices = tuple(
+        source_index
+        for source_index in sorted(search.active_source_indices)
+        if reachable_requirements[source_index] == full_requirement_mask
+    )
+    if not start_indices:
+        return None
+    return replace(
+        search,
+        full_requirement_mask=full_requirement_mask,
+        source_coverage=source_requirement_tuple,
+        reachable_coverage=reachable_requirements,
+        start_indices=start_indices,
+    )
+
+
+def _finalize_conditioned_source_search(
+    context: _ConditionedIntervalSearchContext,
+    search: Optional[_ConditionedSourceSearch],
+) -> Optional[_ConditionedSourceSearch]:
+    """Apply exact search-graph constraints after all source restrictions."""
+
+    bridged = _add_adjacent_sink_bridge_requirements(context, search)
+    return _add_single_sink_geometry_requirements(context, bridged)
+
+
+def _single_sink_geometry_start_allowed(
+    context: _ConditionedIntervalSearchContext,
+    sink: GridPoint,
+    source: GridPoint,
+) -> bool:
+    """Return whether ``source`` may be first for a canonical one-sink CRT1 interval."""
+
+    source_x, _source_y = source
+    _sink_x, sink_y = sink
+    _max_x, max_y = context.bounds.max_grade
+    return (
+        (sink_y >= max_y or (source_x, sink_y + 1) in context.top_p1_support)
+        and (source_x <= 0 or (source_x - 1, sink_y) in context.soc_q1_support)
+    )
+
+
+def _single_sink_geometry_edge_allowed(
+    context: _ConditionedIntervalSearchContext,
+    left_source: GridPoint,
+    right_source: GridPoint,
+) -> bool:
+    """Return whether one source transition has its required proper sink."""
+
+    return (
+        right_source[0] - 1,
+        left_source[1] - 1,
+    ) in context.soc_q1_support
+
+
+def _single_sink_geometry_terminal_allowed(
+    context: _ConditionedIntervalSearchContext,
+    sink: GridPoint,
+    source: GridPoint,
+) -> bool:
+    """Return whether ``source`` may be last for a canonical one-sink CRT1 interval."""
+
+    sink_x, _sink_y = sink
+    _source_x, source_y = source
+    max_x, _max_y = context.bounds.max_grade
+    return (
+        (sink_x >= max_x or (sink_x + 1, source_y) in context.top_p1_support)
+        and (source_y <= 0 or (sink_x, source_y - 1) in context.soc_q1_support)
+    )
+
+
+def _add_single_sink_geometry_requirements(
+    context: _ConditionedIntervalSearchContext,
+    search: Optional[_ConditionedSourceSearch],
+) -> Optional[_ConditionedSourceSearch]:
+    """Move every one-sink CRT1 geometry condition into the source-path DAG.
+
+    With one fixed sink, the interval hull is automatically canonical and
+    connected.  Its remaining proper-source/proper-sink conditions split
+    exactly into a first-source condition, one condition per source edge, and
+    a last-source condition.  Invalid last sources remain traversable because
+    a later source can still terminate the path validly.
+    """
+
+    if (
+        search is None
+        or not context.single_sink_geometry_pruning
+        or context.criterion not in {"crt1", "crt1_2d"}
+        or len(search.sinks) != 1
+    ):
+        return search
+
+    sink = search.sinks[0]
+    points = context.source_dag.points
+    terminal_indices = frozenset(
+        source_index
+        for source_index in search.active_source_indices
+        if _single_sink_geometry_terminal_allowed(
+            context,
+            sink,
+            points[source_index],
+        )
+    )
+    if not terminal_indices:
+        return None
+
+    geometry_successors = tuple(
+        tuple(
+            next_index
+            for next_index in successors
+            if _single_sink_geometry_edge_allowed(
+                context,
+                points[source_index],
+                points[next_index],
+            )
+        )
+        if source_index in search.active_source_indices
+        else ()
+        for source_index, successors in enumerate(search.active_successors)
+    )
+
+    can_reach_terminal = [False] * len(points)
+    for source_index in range(len(points) - 1, -1, -1):
+        if source_index not in search.active_source_indices:
+            continue
+        can_reach_terminal[source_index] = (
+            source_index in terminal_indices
+            or any(can_reach_terminal[next_index] for next_index in geometry_successors[source_index])
+        )
+    pruned_successors = tuple(
+        tuple(
+            next_index
+            for next_index in successors
+            if can_reach_terminal[next_index]
+        )
+        for successors in geometry_successors
+    )
+    reachable_coverage = _reachable_coverage_masks(
+        context.source_dag,
+        search.active_source_indices,
+        search.source_coverage,
+        active_successors=pruned_successors,
+    )
+    start_indices = tuple(
+        source_index
+        for source_index in sorted(search.active_source_indices)
+        if can_reach_terminal[source_index]
+        and reachable_coverage[source_index] == search.full_requirement_mask
+        and _single_sink_geometry_start_allowed(
+            context,
+            sink,
+            points[source_index],
+        )
+    )
+    if not start_indices:
+        return None
+    return replace(
+        search,
+        active_successors=pruned_successors,
+        reachable_coverage=reachable_coverage,
+        start_indices=start_indices,
+        completion_indices=terminal_indices,
+    )
+
+
+def _adapt_conditioned_source_search(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> Optional[_ConditionedSourceSearch]:
+    """Choose an exact per-sink socle-cone strategy deterministically."""
+
+    if context.socle_supports is None or context.socle_r is None:
+        return replace(search, socle_cone_decision="no_filter")
+    if context.socle_cone_pruning == "off":
+        return replace(search, socle_cone_decision="off")
+
+    complete_path_count = 0
+    path_count_capped = False
+    if context.socle_cone_pruning == "always":
+        decision = "always"
+    else:
+        complete_path_count, path_count_capped = _conditioned_complete_path_count_capped(
+            search,
+            _SOCLE_CONE_LARGE_COMPLETE_PATHS,
+        )
+        if complete_path_count <= _SOCLE_CONE_SMALL_COMPLETE_PATHS:
+            return replace(
+                search,
+                socle_cone_decision="small",
+                socle_cone_complete_path_count=complete_path_count,
+                socle_cone_complete_path_count_capped=path_count_capped,
+            )
+        if complete_path_count >= _SOCLE_CONE_LARGE_COMPLETE_PATHS:
+            decision = "large"
+        else:
+            scan_bound = _socle_cone_scan_cell_bound(context, search)
+            scan_work_bound = scan_bound * len(search.sinks)
+            if complete_path_count < (
+                _SOCLE_CONE_MINIMUM_WORK_RATIO * max(1, scan_work_bound)
+            ):
+                return replace(
+                    search,
+                    socle_cone_decision="direct_cost",
+                    socle_cone_complete_path_count=complete_path_count,
+                    socle_cone_complete_path_count_capped=False,
+                )
+            decision = "cost"
+
+    safe_indices, scanned_cells = _socle_cone_safe_source_indices(
+        context,
+        search,
+    )
+    search_with_diagnostics = replace(
+        search,
+        socle_filter_prevalidated=True,
+        socle_cone_pruned=(safe_indices != search.active_source_indices),
+        socle_cone_decision=decision,
+        socle_cone_complete_path_count=complete_path_count,
+        socle_cone_complete_path_count_capped=path_count_capped,
+        socle_cone_scanned_cells=scanned_cells,
+    )
+    return _restrict_conditioned_source_search(
+        context,
+        search_with_diagnostics,
+        safe_indices,
+        socle_filter_prevalidated=True,
+        socle_cone_pruned=(safe_indices != search.active_source_indices),
+        socle_cone_decision=decision,
+    )
+
+
+def _conditioned_complete_path_count_capped(
+    search: _ConditionedSourceSearch,
+    cap: int,
+) -> tuple[int, bool]:
+    """Count coverage-complete DFS paths exactly, saturating just above ``cap``."""
+
+    if cap < 1:
+        raise ValueError("cap must be positive.")
+    saturation = cap + 1
+    count_cache: dict[tuple[int, int], int] = {}
+
+    def child_states(last_index: int, coverage: int) -> tuple[tuple[int, int], ...]:
+        children = []
+        for next_index in search.active_successors[last_index]:
+            if (
+                coverage != search.full_requirement_mask
+                and coverage | search.reachable_coverage[next_index]
+                != search.full_requirement_mask
+            ):
+                continue
+            children.append(
+                (next_index, coverage | search.source_coverage[next_index])
+            )
+        return tuple(children)
+
+    def count_state(initial_state: tuple[int, int]) -> int:
+        stack: list[tuple[tuple[int, int], bool]] = [(initial_state, False)]
+        while stack:
+            state, expanded = stack.pop()
+            if state in count_cache:
+                continue
+            last_index, coverage = state
+            children = child_states(last_index, coverage)
+            if not expanded:
+                stack.append((state, True))
+                for child in reversed(children):
+                    if child not in count_cache:
+                        stack.append((child, False))
+                continue
+
+            count = (
+                1
+                if coverage == search.full_requirement_mask
+                and last_index in search.completion_indices
+                else 0
+            )
+            for child in children:
+                count += count_cache[child]
+                if count >= saturation:
+                    count = saturation
+                    break
+            count_cache[state] = count
+        return count_cache[initial_state]
+
+    total = 0
+    for start_index in search.start_indices:
+        total += count_state(
+            (start_index, search.source_coverage[start_index])
+        )
+        if total >= saturation:
+            total = saturation
+            break
+    return min(total, cap), total > cap
+
+
+def _socle_cone_scan_cell_bound(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> int:
+    """Return a deterministic upper bound for the row-skyline scan."""
+
+    if not search.active_source_indices:
+        return 0
+    active_sources = tuple(
+        context.source_dag.points[index]
+        for index in search.active_source_indices
+    )
+    min_x = min(point[0] for point in active_sources)
+    min_y = min(point[1] for point in active_sources)
+    max_y = max(point[1] for point in search.sinks)
+    cell_count = 0
+    for y_coord in range(min_y, max_y + 1):
+        row_max_x = max(
+            (
+                sink_x
+                for sink_x, sink_y in search.sinks
+                if sink_y >= y_coord
+            ),
+            default=min_x - 1,
+        )
+        if row_max_x >= min_x:
+            cell_count += row_max_x - min_x + 1
+    return cell_count
+
+
+def _socle_cone_safe_source_indices(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+) -> tuple[frozenset[int], int]:
+    """Build the exact bad-point skyline and retain sources northeast of it."""
+
+    socle_supports = context.socle_supports
+    socle_r = context.socle_r
+    if socle_supports is None or socle_r is None:
+        return search.active_source_indices, 0
+    if not search.active_source_indices:
+        return frozenset(), 0
+
+    active_sources = tuple(
+        context.source_dag.points[index]
+        for index in search.active_source_indices
+    )
+    min_x = min(point[0] for point in active_sources)
+    min_y = min(point[1] for point in active_sources)
+    max_y = max(point[1] for point in search.sinks)
+    skyline_by_y: dict[int, int] = {}
+    suffix_rightmost_bad = -1
+    scanned_cells = 0
+
+    for y_coord in range(max_y, min_y - 1, -1):
+        row_max_x = max(
+            (
+                sink_x
+                for sink_x, sink_y in search.sinks
+                if sink_y >= y_coord
+            ),
+            default=min_x - 1,
+        )
+        rightmost_bad = -1
+        for x_coord in range(row_max_x, min_x - 1, -1):
+            scanned_cells += 1
+            point = (x_coord, y_coord)
+            height = _height_from_sinks_fast(point, search.sinks)
+            if height < 0:
+                continue
+            if height >= socle_r:
+                break
+            if point not in socle_supports.get(height + 1, _EMPTY_GRID_POINTS):
+                rightmost_bad = x_coord
+                break
+        suffix_rightmost_bad = max(suffix_rightmost_bad, rightmost_bad)
+        skyline_by_y[y_coord] = suffix_rightmost_bad
+
+    safe_indices = frozenset(
+        source_index
+        for source_index in search.active_source_indices
+        if context.source_dag.points[source_index][0]
+        > skyline_by_y[context.source_dag.points[source_index][1]]
+    )
+    return safe_indices, scanned_cells
+
+
+def _restrict_conditioned_source_search(
+    context: _ConditionedIntervalSearchContext,
+    search: _ConditionedSourceSearch,
+    active_source_indices: frozenset[int],
+    *,
+    socle_filter_prevalidated: bool,
+    socle_cone_pruned: bool,
+    socle_cone_decision: str,
+) -> Optional[_ConditionedSourceSearch]:
+    """Rebuild the active DAG after exact source removal or worker override."""
+
+    all_coverage = 0
+    for source_index in active_source_indices:
+        all_coverage |= search.source_coverage[source_index]
+    if all_coverage != search.full_requirement_mask:
+        return None
+
+    active_successors = tuple(
+        (
+            tuple(
+                next_index
+                for next_index in successors
+                if next_index in active_source_indices
+            )
+            if source_index in active_source_indices
+            else ()
+        )
+        for source_index, successors in enumerate(context.source_dag.successors)
+    )
+    reachable_coverage = _reachable_coverage_masks(
+        context.source_dag,
+        active_source_indices,
+        search.source_coverage,
+        active_successors=active_successors,
+    )
+    start_indices = tuple(
+        source_index
+        for source_index in sorted(active_source_indices)
+        if reachable_coverage[source_index] == search.full_requirement_mask
+    )
+    if not start_indices:
+        return None
+    return replace(
+        search,
+        active_source_indices=active_source_indices,
+        active_successors=active_successors,
+        reachable_coverage=reachable_coverage,
+        start_indices=start_indices,
+        completion_indices=search.completion_indices.intersection(active_source_indices),
+        socle_filter_prevalidated=socle_filter_prevalidated,
+        socle_cone_pruned=socle_cone_pruned,
+        socle_cone_decision=socle_cone_decision,
+    )
+
+
+def _conditioned_source_start_indices(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+) -> tuple[int, ...]:
+    """Return the exact, ordered first-source prefixes for one sink antichain."""
+
+    search = _prepare_conditioned_source_search(context, sink_indices)
+    return () if search is None else search.start_indices
+
+
+def _conditioned_source_prefix_groups(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+    requested_task_count: int,
+    *,
+    prepared_search: Optional[_ConditionedSourceSearch] = None,
+) -> tuple[tuple[_SourcePrefixComponent, ...], ...]:
+    """Partition one source DFS forest into ordered, workload-aware tasks."""
+
+    if requested_task_count < 1:
+        raise ValueError("requested_task_count must be positive.")
+    search = (
+        prepared_search
+        if prepared_search is not None
+        else _prepare_conditioned_source_search(context, sink_indices)
+    )
+    if search is None or not search.start_indices:
+        return ((),)
+
+    count_cap = (1 << 63) - 1
+    count_cache: dict[tuple[int, int], int] = {}
+
+    def children(last_index: int, coverage: int) -> tuple[tuple[int, int], ...]:
+        descendants = []
+        for next_index in search.active_successors[last_index]:
+            if (
+                coverage != search.full_requirement_mask
+                and coverage | search.reachable_coverage[next_index] != search.full_requirement_mask
+            ):
+                continue
+            descendants.append(
+                (next_index, coverage | search.source_coverage[next_index])
+            )
+        return tuple(descendants)
+
+    def subtree_count(last_index: int, coverage: int) -> int:
+        key = (last_index, coverage)
+        cached = count_cache.get(key)
+        if cached is not None:
+            return cached
+        count = 1
+        for next_index, next_coverage in children(last_index, coverage):
+            count = min(count_cap, count + subtree_count(next_index, next_coverage))
+        count_cache[key] = count
+        return count
+
+    components = [
+        _SourcePrefixComponent((start_index,))
+        for start_index in search.start_indices
+    ]
+
+    def component_coverage(component: _SourcePrefixComponent) -> int:
+        coverage = 0
+        for point_index in component.indices:
+            coverage |= search.source_coverage[point_index]
+        return coverage
+
+    def component_weight(component: _SourcePrefixComponent) -> int:
+        if not component.include_descendants:
+            return 1
+        coverage = component_coverage(component)
+        return subtree_count(component.indices[-1], coverage)
+
+    total_weight = min(
+        count_cap,
+        sum(component_weight(component) for component in components),
+    )
+    target_weight = max(1, (total_weight + requested_task_count - 1) // requested_task_count)
+    split_limit = max(requested_task_count * 4, requested_task_count)
+    split_count = 0
+    while split_count < split_limit:
+        weighted = [
+            (component_weight(component), component_index)
+            for component_index, component in enumerate(components)
+            if component.include_descendants
+        ]
+        if not weighted:
+            break
+        largest_weight, largest_index = max(weighted, key=lambda item: (item[0], -item[1]))
+        if len(components) >= requested_task_count and largest_weight <= target_weight:
+            break
+        component = components[largest_index]
+        coverage = component_coverage(component)
+        descendants = children(component.indices[-1], coverage)
+        if not descendants:
+            components[largest_index] = _SourcePrefixComponent(
+                component.indices,
+                include_descendants=False,
+            )
+            continue
+        replacement = [_SourcePrefixComponent(component.indices, include_descendants=False)]
+        replacement.extend(
+            _SourcePrefixComponent(component.indices + (next_index,))
+            for next_index, _next_coverage in descendants
+        )
+        components[largest_index : largest_index + 1] = replacement
+        split_count += 1
+
+    weights = tuple(component_weight(component) for component in components)
+    return _partition_weighted_source_prefix_components(
+        tuple(components),
+        weights,
+        requested_task_count,
+    )
+
+
+def _partition_weighted_source_prefix_components(
+    components: tuple[_SourcePrefixComponent, ...],
+    weights: tuple[int, ...],
+    requested_task_count: int,
+) -> tuple[tuple[_SourcePrefixComponent, ...], ...]:
+    if len(components) != len(weights):
+        raise ValueError("Source-prefix components and weights have different lengths.")
+    if not components:
+        return ((),)
+
+    group_count = min(requested_task_count, len(components))
+    groups: list[tuple[_SourcePrefixComponent, ...]] = []
+    current: list[_SourcePrefixComponent] = []
+    current_weight = 0
+    remaining_weight = sum(weights)
+    remaining_groups = group_count
+    for component_index, (component, weight) in enumerate(zip(components, weights)):
+        components_left = len(components) - component_index
+        if current and len(groups) < group_count - 1:
+            target = max(1, (remaining_weight + remaining_groups - 1) // remaining_groups)
+            close_for_balance = (
+                current_weight >= target
+                or (
+                    current_weight + weight > target
+                    and abs(current_weight - target)
+                    <= abs(current_weight + weight - target)
+                )
+            )
+            close_to_preserve_nonempty_groups = components_left == remaining_groups - 1
+            if close_for_balance or close_to_preserve_nonempty_groups:
+                groups.append(tuple(current))
+                remaining_weight -= current_weight
+                remaining_groups -= 1
+                current = []
+                current_weight = 0
+        current.append(component)
+        current_weight += weight
+    if current:
+        groups.append(tuple(current))
+    return tuple(groups)
+
+
+_SINGLE_SINK_SURVIVOR_CACHE_MISSING = object()
+_SingleSinkRadicalProfile = tuple[int, ...]
+
+
+class _SingleSinkSurvivorCounter:
+    """Count retained one-sink suffixes from an exact radical-envelope state.
+
+    A state stores the newest source followed by the older record minima of
+    ``source_x + source_y``.  Its thresholds are the corresponding source
+    y-coordinates.  This is a canonical run-length encoding of the function
+
+    ``mu(y) = min(source_x + source_y for source_y <= y)``.
+
+    Geometry is already encoded by ``search.active_successors`` and
+    ``search.completion_indices``.  Socle support must either be absent or
+    exactly prevalidated before this counter is constructed.  The counter is
+    used only for physical-task weights; normal enumeration still visits all
+    accepted zero-survivor branches and therefore preserves every statistic.
+    """
+
+    def __init__(
+        self,
+        context: _ConditionedIntervalSearchContext,
+        search: _ConditionedSourceSearch,
+        memo_entry_limit: int,
+    ) -> None:
+        self.context = context
+        self.search = search
+        self.points = context.source_dag.points
+        self.source_sums = tuple(
+            x_coord + y_coord for x_coord, y_coord in self.points
+        )
+        self.sink = search.sinks[0]
+        self.radical_supports = context.radical_supports
+        self.radical_r = context.radical_r
+        self.memo_entry_limit = memo_entry_limit
+        self._known_states: set[_SingleSinkRadicalProfile] = set()
+        self._count_cache: dict[_SingleSinkRadicalProfile, int] = {}
+        self._transition_cache: dict[
+            tuple[_SingleSinkRadicalProfile, int],
+            Optional[_SingleSinkRadicalProfile],
+        ] = {}
+        self._terminal_cache: dict[_SingleSinkRadicalProfile, bool] = {}
+
+    @property
+    def memo_entry_count(self) -> int:
+        return (
+            len(self._known_states)
+            + len(self._count_cache)
+            + len(self._transition_cache)
+            + len(self._terminal_cache)
+        )
+
+    def _reserve_memo_entry(self) -> None:
+        if self.memo_entry_count >= self.memo_entry_limit:
+            raise _SingleSinkSurvivorMemoLimitExceeded(
+                "Single-sink survivor memo limit was exceeded."
+            )
+
+    def _register_state(
+        self,
+        state: _SingleSinkRadicalProfile,
+    ) -> _SingleSinkRadicalProfile:
+        if state not in self._known_states:
+            self._reserve_memo_entry()
+            self._known_states.add(state)
+        return state
+
+    def _cache_transition(
+        self,
+        key: tuple[_SingleSinkRadicalProfile, int],
+        value: Optional[_SingleSinkRadicalProfile],
+    ) -> Optional[_SingleSinkRadicalProfile]:
+        self._reserve_memo_entry()
+        self._transition_cache[key] = value
+        return value
+
+    def _first_state(self, source_index: int) -> _SingleSinkRadicalProfile:
+        return self._register_state((source_index,))
+
+    def _extend_state(
+        self,
+        state: _SingleSinkRadicalProfile,
+        child_index: int,
+    ) -> _SingleSinkRadicalProfile:
+        if self.radical_supports is None or self.radical_r is None:
+            return self._register_state((child_index,))
+        child_sum = self.source_sums[child_index]
+        offset = 0
+        while (
+            offset < len(state)
+            and self.source_sums[state[offset]] >= child_sum
+        ):
+            offset += 1
+        return self._register_state((child_index,) + state[offset:])
+
+    def _strip_passes(
+        self,
+        state: _SingleSinkRadicalProfile,
+        x_start: int,
+        x_end: int,
+    ) -> bool:
+        radical_supports = self.radical_supports
+        radical_r = self.radical_r
+        if (
+            radical_supports is None
+            or radical_r is None
+            or radical_r < 1
+            or x_start >= x_end
+        ):
+            return True
+
+        record_offset = 0
+        minimum_source_sum: Optional[int] = None
+        start_y = self.points[state[0]][1]
+        for y_coord in range(start_y, self.sink[1] + 1):
+            while (
+                record_offset < len(state)
+                and self.points[state[record_offset]][1] <= y_coord
+            ):
+                minimum_source_sum = self.source_sums[state[record_offset]]
+                record_offset += 1
+            if minimum_source_sum is None:
+                continue
+            for x_coord in range(x_start, x_end):
+                depth = x_coord + y_coord - minimum_source_sum
+                if depth >= radical_r:
+                    break
+                if (x_coord, y_coord) not in radical_supports.get(
+                    depth + 1,
+                    _EMPTY_GRID_POINTS,
+                ):
+                    return False
+        return True
+
+    def transition(
+        self,
+        state: _SingleSinkRadicalProfile,
+        child_index: int,
+    ) -> Optional[_SingleSinkRadicalProfile]:
+        key = (state, child_index)
+        cached = self._transition_cache.get(
+            key,
+            _SINGLE_SINK_SURVIVOR_CACHE_MISSING,
+        )
+        if cached is not _SINGLE_SINK_SURVIVOR_CACHE_MISSING:
+            return cached  # type: ignore[return-value]
+
+        last_index = state[0]
+        last_source = self.points[last_index]
+        child_source = self.points[child_index]
+        if not self._strip_passes(
+            state,
+            last_source[0],
+            child_source[0],
+        ):
+            return self._cache_transition(key, None)
+        child_state = self._extend_state(state, child_index)
+        return self._cache_transition(key, child_state)
+
+    def terminal_passes(
+        self,
+        state: _SingleSinkRadicalProfile,
+    ) -> bool:
+        cached = self._terminal_cache.get(
+            state,
+            _SINGLE_SINK_SURVIVOR_CACHE_MISSING,
+        )
+        if cached is not _SINGLE_SINK_SURVIVOR_CACHE_MISSING:
+            return bool(cached)
+        last_source = self.points[state[0]]
+        accepted = self._strip_passes(
+            state,
+            last_source[0],
+            self.sink[0] + 1,
+        )
+        self._reserve_memo_entry()
+        self._terminal_cache[state] = accepted
+        return accepted
+
+    def count(self, state: _SingleSinkRadicalProfile) -> int:
+        """Return the exact retained suffix count without Python recursion."""
+
+        cached = self._count_cache.get(state)
+        if cached is not None:
+            return cached
+
+        stack: list[tuple[_SingleSinkRadicalProfile, bool]] = [
+            (state, False)
+        ]
+        while stack:
+            current, expanded = stack.pop()
+            if current in self._count_cache:
+                continue
+            last_index = current[0]
+            if not expanded:
+                stack.append((current, True))
+                child_states = []
+                for child_index in self.search.active_successors[last_index]:
+                    child_state = self.transition(current, child_index)
+                    if (
+                        child_state is not None
+                        and child_state not in self._count_cache
+                    ):
+                        child_states.append(child_state)
+                stack.extend(
+                    (child_state, False)
+                    for child_state in reversed(child_states)
+                )
+                continue
+
+            total = int(
+                last_index in self.search.completion_indices
+                and self.terminal_passes(current)
+            )
+            for child_index in self.search.active_successors[last_index]:
+                child_state = self.transition(current, child_index)
+                if child_state is not None:
+                    total += self._count_cache[child_state]
+            self._reserve_memo_entry()
+            self._count_cache[current] = total
+        return self._count_cache[state]
+
+    def prefix_state(
+        self,
+        indices: tuple[int, ...],
+    ) -> Optional[_SingleSinkRadicalProfile]:
+        if not indices:
+            raise ValueError("A source-prefix component cannot be empty.")
+        first_index = indices[0]
+        if first_index not in self.search.active_source_indices:
+            raise ValueError("A source-prefix component contains an inactive point.")
+        state = self._first_state(first_index)
+        previous_index = first_index
+        for child_index in indices[1:]:
+            if child_index not in self.search.active_successors[previous_index]:
+                raise ValueError("A source-prefix component is not a DAG path.")
+            next_state = self.transition(state, child_index)
+            if next_state is None:
+                return None
+            state = next_state
+            previous_index = child_index
+        return state
+
+    def component_weight(
+        self,
+        component: _SourcePrefixComponent,
+        state: Optional[_SingleSinkRadicalProfile] = None,
+    ) -> int:
+        if state is None:
+            state = self.prefix_state(component.indices)
+        if state is None:
+            return 0
+        if component.include_descendants:
+            return self.count(state)
+        return int(
+            state[0] in self.search.completion_indices
+            and self.terminal_passes(state)
+        )
+
+
+@dataclass(frozen=True)
+class _WeightedSourcePrefixComponent:
+    component: _SourcePrefixComponent
+    state: Optional[_SingleSinkRadicalProfile]
+    survivor_weight: int
+
+
+def _prepare_single_sink_survivor_counter(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+    search: _ConditionedSourceSearch,
+    memo_entry_limit: int,
+) -> Optional[_SingleSinkSurvivorCounter]:
+    """Return an exact counter only when every non-radical filter is in the DAG."""
+
+    if len(sink_indices) != 1 or len(search.sinks) != 1:
+        return None
+    if context.criterion not in {"crt0", "crt1", "crt1_2d"}:
+        return None
+    if (
+        context.criterion in {"crt1", "crt1_2d"}
+        and not context.single_sink_geometry_pruning
+    ):
+        return None
+    if (
+        context.socle_supports is not None
+        and context.socle_r is not None
+        and not search.socle_filter_prevalidated
+    ):
+        return None
+    if (
+        context.radical_supports is not None
+        and context.radical_r is not None
+        and not context.single_sink_radical_pruning
+    ):
+        return None
+    if search.full_requirement_mask != 1:
+        return None
+    if any(
+        search.source_coverage[source_index] != 1
+        for source_index in search.active_source_indices
+    ):
+        return None
+    return _SingleSinkSurvivorCounter(
+        context,
+        search,
+        memo_entry_limit,
+    )
+
+
+def _split_survivor_weighted_component(
+    counter: _SingleSinkSurvivorCounter,
+    weighted: _WeightedSourcePrefixComponent,
+) -> tuple[_WeightedSourcePrefixComponent, ...]:
+    component = weighted.component
+    state = weighted.state
+    if not component.include_descendants or state is None:
+        return (weighted,)
+
+    path = component.indices
+    last_index = state[0]
+    terminal_component = _SourcePrefixComponent(
+        path,
+        include_descendants=False,
+    )
+    replacement = [
+        _WeightedSourcePrefixComponent(
+            terminal_component,
+            state,
+            counter.component_weight(terminal_component, state),
+        )
+    ]
+    for child_index in counter.search.active_successors[last_index]:
+        child_state = counter.transition(state, child_index)
+        if child_state is None:
+            # The production radical transition guard skips this entire branch.
+            continue
+        child_component = _SourcePrefixComponent(path + (child_index,))
+        replacement.append(
+            _WeightedSourcePrefixComponent(
+                child_component,
+                child_state,
+                counter.count(child_state),
+            )
+        )
+    if sum(item.survivor_weight for item in replacement) != weighted.survivor_weight:
+        raise RuntimeError("Single-sink survivor split did not conserve weight.")
+    return tuple(replacement)
+
+
+def _survivor_weighted_frontier(
+    counter: _SingleSinkSurvivorCounter,
+    components: tuple[_SourcePrefixComponent, ...],
+    target_weight: int,
+) -> tuple[_WeightedSourcePrefixComponent, ...]:
+    frontier = []
+    for component in components:
+        state = counter.prefix_state(component.indices)
+        frontier.append(
+            _WeightedSourcePrefixComponent(
+                component,
+                state,
+                counter.component_weight(component, state),
+            )
+        )
+
+    while True:
+        splittable = [
+            (item.survivor_weight, item_index)
+            for item_index, item in enumerate(frontier)
+            if item.component.include_descendants
+            and item.state is not None
+            and item.survivor_weight > target_weight
+        ]
+        if not splittable:
+            break
+        _largest_weight, largest_index = max(
+            splittable,
+            key=lambda item: (item[0], -item[1]),
+        )
+        replacement = _split_survivor_weighted_component(
+            counter,
+            frontier[largest_index],
+        )
+        if len(replacement) == 1 and replacement[0] == frontier[largest_index]:
+            raise RuntimeError("A heavy survivor component could not be split.")
+        if len(frontier) - 1 + len(replacement) > counter.memo_entry_limit:
+            raise _SingleSinkSurvivorMemoLimitExceeded(
+                "Single-sink survivor component limit was exceeded."
+            )
+        frontier[largest_index : largest_index + 1] = replacement
+    return tuple(frontier)
+
+
+def _contiguous_minimax_source_prefix_partition(
+    weighted_components: tuple[_WeightedSourcePrefixComponent, ...],
+    requested_task_count: int,
+) -> tuple[tuple[_SourcePrefixComponent, ...], ...]:
+    """Return an exact ordered partition minimizing its maximum survivor weight."""
+
+    if not weighted_components:
+        return ((),)
+    if requested_task_count < 1:
+        raise ValueError("requested_task_count must be positive.")
+    if len(weighted_components) < requested_task_count:
+        raise _SingleSinkSurvivorMemoLimitExceeded(
+            "Too few exact frontier components for the requested partition."
+        )
+
+    weights = tuple(item.survivor_weight for item in weighted_components)
+
+    def groups_needed(limit: int) -> int:
+        group_count = 1
+        current_weight = 0
+        for weight in weights:
+            if current_weight and current_weight + weight > limit:
+                group_count += 1
+                current_weight = 0
+            current_weight += weight
+        return group_count
+
+    total_weight = sum(weights)
+    lower = max(
+        max(weights, default=0),
+        (total_weight + requested_task_count - 1) // requested_task_count,
+    )
+    upper = total_weight
+    while lower < upper:
+        middle = (lower + upper) // 2
+        if groups_needed(middle) <= requested_task_count:
+            upper = middle
+        else:
+            lower = middle + 1
+    limit = lower
+
+    groups: list[list[_WeightedSourcePrefixComponent]] = []
+    current: list[_WeightedSourcePrefixComponent] = []
+    current_weight = 0
+    for item in weighted_components:
+        if current and current_weight + item.survivor_weight > limit:
+            groups.append(current)
+            current = []
+            current_weight = 0
+        current.append(item)
+        current_weight += item.survivor_weight
+    if current:
+        groups.append(current)
+
+    while len(groups) < requested_task_count:
+        split_index = next(
+            (
+                group_index
+                for group_index, group in enumerate(groups)
+                if len(group) > 1
+            ),
+            None,
+        )
+        if split_index is None:
+            raise _SingleSinkSurvivorMemoLimitExceeded(
+                "Could not reconstruct the requested exact partition."
+            )
+        group = groups[split_index]
+        groups[split_index : split_index + 1] = [group[:-1], group[-1:]]
+
+    return tuple(
+        tuple(item.component for item in group)
+        for group in groups
+    )
+
+
+def _conditioned_single_sink_survivor_refinement_plan(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+    logical_source_prefix_groups: Sequence[
+        Optional[Sequence[_SourcePrefixComponent]]
+    ],
+    refinement_factor: int,
+    *,
+    prepared_search: Optional[_ConditionedSourceSearch] = None,
+    minimum_total_weight: int = 1,
+    memo_entry_limit: int = 200000,
+) -> Optional[_SingleSinkSurvivorRefinementPlan]:
+    """Plan adaptive exact physical groups, or atomically request raw fallback."""
+
+    for value, name in (
+        (refinement_factor, "refinement_factor"),
+        (minimum_total_weight, "minimum_total_weight"),
+        (memo_entry_limit, "memo_entry_limit"),
+    ):
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a positive integer.")
+        try:
+            normalized_value = integer_index(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a positive integer.") from exc
+        if normalized_value < 1:
+            raise ValueError(f"{name} must be a positive integer.")
+    normalized_refinement_factor = integer_index(refinement_factor)
+    normalized_minimum_weight = integer_index(minimum_total_weight)
+    normalized_memo_limit = integer_index(memo_entry_limit)
+
+    search = (
+        prepared_search
+        if prepared_search is not None
+        else _prepare_conditioned_source_search(context, sink_indices)
+    )
+    if search is None or not logical_source_prefix_groups:
+        return None
+    counter = _prepare_single_sink_survivor_counter(
+        context,
+        sink_indices,
+        search,
+        normalized_memo_limit,
+    )
+    if counter is None:
+        return None
+
+    normalized_groups = []
+    for group in logical_source_prefix_groups:
+        if group is None:
+            materialized = _conditioned_source_prefix_groups(
+                context,
+                sink_indices,
+                1,
+                prepared_search=search,
+            )
+            if len(materialized) != 1:
+                raise RuntimeError("Could not materialize one logical source forest.")
+            normalized_groups.append(materialized[0])
+        else:
+            normalized_groups.append(tuple(group))
+
+    try:
+        logical_weights = tuple(
+            sum(counter.component_weight(component) for component in group)
+            for group in normalized_groups
+        )
+        total_survivors = sum(logical_weights)
+        target_weight = max(
+            1,
+            (
+                total_survivors
+                + len(normalized_groups) * normalized_refinement_factor
+                - 1
+            )
+            // (len(normalized_groups) * normalized_refinement_factor),
+        )
+
+        groups_by_logical_task = []
+        for group, logical_weight in zip(normalized_groups, logical_weights):
+            requested_count = max(
+                1,
+                (logical_weight + target_weight - 1) // target_weight,
+            )
+            if total_survivors < normalized_minimum_weight or requested_count == 1:
+                groups_by_logical_task.append((group,))
+                continue
+            frontier = _survivor_weighted_frontier(
+                counter,
+                group,
+                target_weight,
+            )
+            groups_by_logical_task.append(
+                _contiguous_minimax_source_prefix_partition(
+                    frontier,
+                    requested_count,
+                )
+            )
+    except _SingleSinkSurvivorMemoLimitExceeded:
+        return None
+
+    return _SingleSinkSurvivorRefinementPlan(
+        physical_groups_by_logical_task=tuple(groups_by_logical_task),
+        logical_survivor_weights=logical_weights,
+        target_survivor_weight=target_weight,
+        memo_entry_count=counter.memo_entry_count,
+    )
+
+
+def _refine_conditioned_source_prefix_components(
+    context: _ConditionedIntervalSearchContext,
+    sink_indices: tuple[int, ...],
+    source_prefix_components: Sequence[_SourcePrefixComponent],
+    requested_task_count: int,
+    *,
+    prepared_search: Optional[_ConditionedSourceSearch] = None,
+    minimum_total_weight: int = 1,
+) -> tuple[tuple[_SourcePrefixComponent, ...], ...]:
+    """Split one logical prefix task into an exact ordered subtree partition.
+
+    The returned component groups are contiguous pieces of the original DFS
+    traversal.  Running them in order therefore produces exactly the same
+    candidates, candidate order, and generation statistics as running
+    ``source_prefix_components`` once.  A scheduler may execute the groups in
+    parallel, then merge their results in the returned order.
+
+    Refinement is skipped when the estimated total DFS-subtree weight is
+    strictly below ``minimum_total_weight``.  A weight equal to the threshold
+    remains eligible for splitting.
+
+    Completed logical tasks do not need to be repartitioned: this function is
+    intended to refine an individual unfinished logical task without changing
+    its external identity or checkpoint key.
+    """
+
+    if requested_task_count < 1:
+        raise ValueError("requested_task_count must be positive.")
+    if isinstance(minimum_total_weight, bool):
+        raise ValueError("minimum_total_weight must be a positive integer.")
+    try:
+        normalized_minimum_total_weight = integer_index(minimum_total_weight)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "minimum_total_weight must be a positive integer."
+        ) from exc
+    if normalized_minimum_total_weight < 1:
+        raise ValueError("minimum_total_weight must be a positive integer.")
+    components = list(source_prefix_components)
+    if requested_task_count == 1 or not components:
+        return (tuple(components),)
+
+    search = (
+        prepared_search
+        if prepared_search is not None
+        else _prepare_conditioned_source_search(context, sink_indices)
+    )
+    if search is None:
+        return (tuple(components),)
+
+    count_cap = (1 << 63) - 1
+    count_cache: dict[tuple[int, int], int] = {}
+
+    def component_coverage(component: _SourcePrefixComponent) -> int:
+        coverage = 0
+        for point_index in component.indices:
+            coverage |= search.source_coverage[point_index]
+        return coverage
+
+    def children(last_index: int, coverage: int) -> tuple[tuple[int, int], ...]:
+        descendants = []
+        for next_index in search.active_successors[last_index]:
+            if (
+                coverage != search.full_requirement_mask
+                and coverage | search.reachable_coverage[next_index]
+                != search.full_requirement_mask
+            ):
+                continue
+            descendants.append(
+                (next_index, coverage | search.source_coverage[next_index])
+            )
+        return tuple(descendants)
+
+    def subtree_count(last_index: int, coverage: int) -> int:
+        key = (last_index, coverage)
+        cached = count_cache.get(key)
+        if cached is not None:
+            return cached
+        count = 1
+        for next_index, next_coverage in children(last_index, coverage):
+            count = min(
+                count_cap,
+                count + subtree_count(next_index, next_coverage),
+            )
+        count_cache[key] = count
+        return count
+
+    def component_weight(component: _SourcePrefixComponent) -> int:
+        if not component.include_descendants:
+            return 1
+        return subtree_count(
+            component.indices[-1],
+            component_coverage(component),
+        )
+
+    total_weight = min(
+        count_cap,
+        sum(component_weight(component) for component in components),
+    )
+    if total_weight < normalized_minimum_total_weight:
+        return (tuple(components),)
+    target_weight = max(
+        1,
+        (total_weight + requested_task_count - 1) // requested_task_count,
+    )
+    split_limit = requested_task_count * 4
+    split_count = 0
+    while split_count < split_limit:
+        weighted = [
+            (component_weight(component), component_index)
+            for component_index, component in enumerate(components)
+            if component.include_descendants
+        ]
+        if not weighted:
+            break
+        largest_weight, largest_index = max(
+            weighted,
+            key=lambda item: (item[0], -item[1]),
+        )
+        if (
+            len(components) >= requested_task_count
+            and largest_weight <= target_weight
+        ):
+            break
+        component = components[largest_index]
+        coverage = component_coverage(component)
+        descendants = children(component.indices[-1], coverage)
+        if not descendants:
+            components[largest_index] = _SourcePrefixComponent(
+                component.indices,
+                include_descendants=False,
+            )
+            continue
+        replacement = [
+            _SourcePrefixComponent(
+                component.indices,
+                include_descendants=False,
+            )
+        ]
+        replacement.extend(
+            _SourcePrefixComponent(component.indices + (next_index,))
+            for next_index, _next_coverage in descendants
+        )
+        components[largest_index : largest_index + 1] = replacement
+        split_count += 1
+
+    weights = tuple(component_weight(component) for component in components)
+    return _partition_weighted_source_prefix_components(
+        tuple(components),
+        weights,
+        requested_task_count,
+    )
+
+
+def _conditioned_candidate_geometry_if_passes(
+    sources: tuple[GridPoint, ...],
+    search: _ConditionedSourceSearch,
+    context: _ConditionedIntervalSearchContext,
+) -> Optional[_ConditionedCandidateGeometry]:
+    """Build one conditioned candidate without repeating its envelope scan."""
+
+    raw_segments = _conditioned_lower_upper_segments(sources, search, context.bounds)
+    compact_segments = tuple(
+        (
+            start,
+            end,
+            (lower_y, upper_y)
+            if lower_y is not None and upper_y is not None and lower_y <= upper_y
+            else None,
+        )
+        for start, end, lower_y, upper_y in raw_segments
+    )
+    summary = _compact_summary_from_segments(
+        compact_segments,
+        context.bounds.max_grade[0] + 1,
+    )
+    if summary is None:
+        return None
+    if not summary.connected or summary.sources != sources or summary.sinks != search.sinks:
+        return None
+
+    proper_sources, proper_sinks = _proper_sources_sinks_from_raw_segments(
+        raw_segments,
+        context.bounds,
+    )
+    if context.criterion in {"crt1", "crt1_2d"}:
+        # Adjacent joins/meets are already enforced by the conditioned DAGs.
+        if any(point not in context.top_p1_support for point in proper_sources):
+            return None
+        if any(point not in context.soc_q1_support for point in proper_sinks):
+            return None
+
+    return _ConditionedCandidateGeometry(
+        summary=summary,
+        source_corners=_adjacent_source_joins(sources),
+        proper_sources=proper_sources,
+        sink_corners=search.sink_corners,
+        proper_sinks=proper_sinks,
+    )
+
+
+def _conditioned_lower_upper_segments(
+    sources: tuple[GridPoint, ...],
+    search: _ConditionedSourceSearch,
+    bounds: GridBounds,
+) -> tuple[tuple[int, int, Optional[int], Optional[int]], ...]:
+    """Return the hull envelope using one monotone pass over both antichains."""
+
+    max_x, _max_y = bounds.max_grade
+    breakpoints = {0, max_x + 1, *search.sink_end_breakpoints}
+    breakpoints.update(source_x for source_x, _source_y in sources)
+    ordered_breakpoints = sorted(breakpoints)
+
+    source_offset = 0
+    lower_y: Optional[int] = None
+    sink_offset = 0
+    segments = []
+    for start, end in zip(ordered_breakpoints, ordered_breakpoints[1:]):
+        if start >= end:
+            continue
+        while source_offset < len(sources) and sources[source_offset][0] <= start:
+            source_y = sources[source_offset][1]
+            lower_y = source_y if lower_y is None else min(lower_y, source_y)
+            source_offset += 1
+        while sink_offset < len(search.sinks) and search.sinks[sink_offset][0] < start:
+            sink_offset += 1
+        upper_y = (
+            search.sink_upper_suffix[sink_offset]
+            if sink_offset < len(search.sink_upper_suffix)
+            else None
+        )
+        segments.append((start, end, lower_y, upper_y))
+    return tuple(segments)
+
+
+def _adjacent_source_joins(sources: Sequence[GridPoint]) -> tuple[GridPoint, ...]:
+    return tuple(
+        (right[0], left[1])
+        for left, right in zip(sources, sources[1:])
+    )
+
+
+def _adjacent_sink_meets(sinks: Sequence[GridPoint]) -> tuple[GridPoint, ...]:
+    return tuple(
+        (left[0], right[1])
+        for left, right in zip(sinks, sinks[1:])
+    )
 
 
 def _iter_intervals_from_supports_conditioned(
@@ -2026,6 +4351,13 @@ def _iter_intervals_from_supports_conditioned(
     socle_filter_r: Optional[int],
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
     radical_filter_r: Optional[int],
+    socle_cone_pruning: str,
+    adjacent_sink_bridge_pruning: bool,
+    single_sink_geometry_pruning: bool,
+    single_sink_radical_pruning: bool,
+    multi_sink_geometry_pruning: bool,
+    multi_sink_radical_pruning: bool,
+    projective_top_to_sink_index: Optional[ProjectiveTopToSinkIndex],
     stats: CandidateGenerationStats,
     progress_callback: Optional[Callable[[CandidateGenerationStats], None]],
     progress_every: int,
@@ -2049,6 +4381,13 @@ def _iter_intervals_from_supports_conditioned(
         socle_filter_r=socle_filter_r,
         radical_layer_supports=radical_layer_supports,
         radical_filter_r=radical_filter_r,
+        socle_cone_pruning=socle_cone_pruning,
+        adjacent_sink_bridge_pruning=adjacent_sink_bridge_pruning,
+        single_sink_geometry_pruning=single_sink_geometry_pruning,
+        single_sink_radical_pruning=single_sink_radical_pruning,
+        multi_sink_geometry_pruning=multi_sink_geometry_pruning,
+        multi_sink_radical_pruning=multi_sink_radical_pruning,
+        projective_top_to_sink_index=projective_top_to_sink_index,
     )
     for sink_indices in _iter_conditioned_sink_antichains(context):
         stats.sink_antichains_visited += 1
@@ -2194,54 +4533,156 @@ def _iter_antichain_index_paths(
     active_indices: Optional[frozenset[int]] = None,
 ) -> Iterator[tuple[int, ...]]:
     active = active_indices if active_indices is not None else frozenset(range(len(dag.points)))
+    active_successors = tuple(
+        tuple(next_index for next_index in successors if next_index in active)
+        for successors in dag.successors
+    )
+    path: list[int] = []
 
-    def dfs(path: tuple[int, ...], last_index: int) -> Iterator[tuple[int, ...]]:
-        yield path
-        for next_index in dag.successors[last_index]:
-            if next_index in active:
-                yield from dfs(path + (next_index,), next_index)
+    def dfs(last_index: int) -> Iterator[tuple[int, ...]]:
+        yield tuple(path)
+        for next_index in active_successors[last_index]:
+            path.append(next_index)
+            yield from dfs(next_index)
+            path.pop()
 
     for start_index in sorted(active):
-        yield from dfs((start_index,), start_index)
+        path.append(start_index)
+        yield from dfs(start_index)
+        path.pop()
 
 
 def _iter_antichain_paths_with_coverage(
     dag: _AntichainDag,
     active_indices: frozenset[int],
-    coverage_masks: Mapping[int, int],
+    coverage_masks: Sequence[int] | Mapping[int, int],
     full_coverage: int,
+    *,
+    start_indices: Optional[Iterable[int]] = None,
+    prefix_components: Optional[Sequence[_SourcePrefixComponent]] = None,
+    active_successors: Optional[Sequence[Sequence[int]]] = None,
+    reachable_coverage: Optional[Sequence[int]] = None,
+    completion_indices: Optional[AbstractSet[int]] = None,
+    transition_accepts: Optional[
+        Callable[[tuple[int, ...], int], bool]
+    ] = None,
 ) -> Iterator[tuple[tuple[int, ...], int]]:
+    if start_indices is not None and prefix_components is not None:
+        raise ValueError("Specify start_indices or prefix_components, not both.")
+    if active_successors is None:
+        active_successors = tuple(
+            tuple(next_index for next_index in successors if next_index in active_indices)
+            for successors in dag.successors
+        )
+    if reachable_coverage is None:
+        reachable_coverage = _reachable_coverage_masks(
+            dag,
+            active_indices,
+            coverage_masks,
+            active_successors=active_successors,
+        )
+
+    ordered_start_indices = (
+        sorted(active_indices)
+        if start_indices is None
+        else tuple(int(index) for index in start_indices)
+    )
+
+    path: list[int] = []
+
+    def dfs(
+        last_index: int,
+        coverage: int,
+        *,
+        include_descendants: bool = True,
+    ) -> Iterator[tuple[tuple[int, ...], int]]:
+        if completion_indices is None or last_index in completion_indices:
+            yield tuple(path), coverage
+        if not include_descendants:
+            return
+        for next_index in active_successors[last_index]:
+            if coverage != full_coverage and coverage | reachable_coverage[next_index] != full_coverage:
+                continue
+            if transition_accepts is not None and not transition_accepts(
+                tuple(path),
+                next_index,
+            ):
+                continue
+            path.append(next_index)
+            yield from dfs(
+                next_index,
+                coverage | coverage_masks[next_index],
+            )
+            path.pop()
+
+    if prefix_components is not None:
+        for component in prefix_components:
+            if not component.indices:
+                continue
+            coverage = 0
+            previous_index: Optional[int] = None
+            component_is_valid = True
+            path.clear()
+            for point_index in component.indices:
+                if point_index not in active_indices:
+                    raise ValueError("Source-prefix component contains an inactive point.")
+                if (
+                    previous_index is not None
+                    and point_index not in active_successors[previous_index]
+                ):
+                    raise ValueError("Source-prefix component is not a DAG path.")
+                if (
+                    previous_index is not None
+                    and transition_accepts is not None
+                    and not transition_accepts(tuple(path), point_index)
+                ):
+                    component_is_valid = False
+                    break
+                coverage |= coverage_masks[point_index]
+                previous_index = point_index
+                path.append(point_index)
+            if not component_is_valid:
+                path.clear()
+                continue
+            yield from dfs(
+                component.indices[-1],
+                coverage,
+                include_descendants=component.include_descendants,
+            )
+            path.clear()
+        return
+
+    for start_index in ordered_start_indices:
+        if start_index not in active_indices:
+            continue
+        if reachable_coverage[start_index] != full_coverage:
+            continue
+        path.append(start_index)
+        yield from dfs(start_index, coverage_masks[start_index])
+        path.pop()
+
+
+def _reachable_coverage_masks(
+    dag: _AntichainDag,
+    active_indices: frozenset[int],
+    coverage_masks: Sequence[int] | Mapping[int, int],
+    *,
+    active_successors: Optional[Sequence[Sequence[int]]] = None,
+) -> tuple[int, ...]:
+    if active_successors is None:
+        active_successors = tuple(
+            tuple(next_index for next_index in successors if next_index in active_indices)
+            for successors in dag.successors
+        )
     reachable_coverage = [0] * len(dag.points)
     for point_index in range(len(dag.points) - 1, -1, -1):
         if point_index not in active_indices:
             continue
         coverage = coverage_masks[point_index]
-        for next_index in dag.successors[point_index]:
-            if next_index in active_indices:
-                coverage |= reachable_coverage[next_index]
+        for next_index in active_successors[point_index]:
+            coverage |= reachable_coverage[next_index]
         reachable_coverage[point_index] = coverage
-
-    def dfs(
-        path: tuple[int, ...],
-        last_index: int,
-        coverage: int,
-    ) -> Iterator[tuple[tuple[int, ...], int]]:
-        yield path, coverage
-        for next_index in dag.successors[last_index]:
-            if next_index not in active_indices:
-                continue
-            if coverage != full_coverage and coverage | reachable_coverage[next_index] != full_coverage:
-                continue
-            yield from dfs(
-                path + (next_index,),
-                next_index,
-                coverage | coverage_masks[next_index],
-            )
-
-    for start_index in sorted(active_indices):
-        if reachable_coverage[start_index] != full_coverage:
-            continue
-        yield from dfs((start_index,), start_index, coverage_masks[start_index])
+    return tuple(reachable_coverage)
 
 
 def _compact_interval_column_range_summary(
@@ -2332,6 +4773,13 @@ def _enumerate_intervals_from_supports_with_stats(
     socle_filter_r: Optional[int] = None,
     radical_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]] = None,
     radical_filter_r: Optional[int] = None,
+    socle_cone_pruning: str = "adaptive",
+    adjacent_sink_bridge_pruning: bool = True,
+    single_sink_geometry_pruning: bool = True,
+    single_sink_radical_pruning: bool = True,
+    multi_sink_geometry_pruning: bool = True,
+    multi_sink_radical_pruning: bool = True,
+    projective_top_to_sink_index: Optional[ProjectiveTopToSinkIndex] = None,
 ) -> tuple[list[IntervalCandidate], int]:
     stats = CandidateGenerationStats()
     retained = list(
@@ -2345,6 +4793,13 @@ def _enumerate_intervals_from_supports_with_stats(
             socle_filter_r=socle_filter_r,
             radical_layer_supports=radical_layer_supports,
             radical_filter_r=radical_filter_r,
+            socle_cone_pruning=socle_cone_pruning,
+            adjacent_sink_bridge_pruning=adjacent_sink_bridge_pruning,
+            single_sink_geometry_pruning=single_sink_geometry_pruning,
+            single_sink_radical_pruning=single_sink_radical_pruning,
+            multi_sink_geometry_pruning=multi_sink_geometry_pruning,
+            multi_sink_radical_pruning=multi_sink_radical_pruning,
+            projective_top_to_sink_index=projective_top_to_sink_index,
             stats=stats,
         )
     )
@@ -2418,6 +4873,18 @@ def _candidate_from_extrema_if_passes(
     return _candidate_from_extrema(src, snk, column_ranges, bounds)
 
 
+def _normalize_socle_cone_pruning(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("socle_cone_pruning must be a string.")
+    mode = value.strip().lower()
+    if mode not in _SOCLE_CONE_PRUNING_MODES:
+        allowed = ", ".join(sorted(_SOCLE_CONE_PRUNING_MODES))
+        raise ValueError(
+            f"socle_cone_pruning must be one of {allowed}; got {value!r}."
+        )
+    return mode
+
+
 def _normalize_optional_socle_filter(
     socle_layer_supports: Optional[Mapping[int, Iterable[GridPoint]]],
     socle_filter_r: Optional[int],
@@ -2480,6 +4947,42 @@ def _effective_radical_filter_r(
     return max(layers) if layers else None
 
 
+def _build_layer_filter_schedule(
+    module_socle_layer_supports: Optional[Mapping[int, AbstractSet[GridPoint]]],
+    socle_filter_r: Optional[int],
+    module_radical_layer_supports: Optional[Mapping[int, AbstractSet[GridPoint]]],
+    radical_filter_r: Optional[int],
+) -> tuple[tuple[int, str, AbstractSet[GridPoint]], ...]:
+    """Bind layer checks once, ordered by the smaller support first."""
+
+    max_layer = max(socle_filter_r or 0, radical_filter_r or 0)
+    schedule: list[tuple[int, str, AbstractSet[GridPoint]]] = []
+    for layer in range(1, max_layer + 1):
+        checks: list[tuple[int, str, AbstractSet[GridPoint]]] = []
+        if (
+            module_socle_layer_supports is not None
+            and socle_filter_r is not None
+            and layer <= socle_filter_r
+        ):
+            allowed = module_socle_layer_supports.get(layer, _EMPTY_GRID_POINTS)
+            checks.append((len(allowed), "socle", allowed))
+        if (
+            module_radical_layer_supports is not None
+            and radical_filter_r is not None
+            and layer <= radical_filter_r
+        ):
+            allowed = module_radical_layer_supports.get(layer, _EMPTY_GRID_POINTS)
+            checks.append((len(allowed), "radical", allowed))
+        schedule.extend(
+            (layer, filter_name, allowed)
+            for _support_size, filter_name, allowed in sorted(
+                checks,
+                key=lambda check: (check[0], check[1]),
+            )
+        )
+    return tuple(schedule)
+
+
 def _passes_crit_r_socle_layers_from_ranges(
     sinks: Sequence[GridPoint],
     column_ranges: Sequence[Optional[tuple[int, int]]],
@@ -2511,48 +5014,81 @@ def _passes_layer_filters_from_ranges(
     socle_filter_r: Optional[int],
     module_radical_layer_supports: Optional[Mapping[int, set[GridPoint]]],
     radical_filter_r: Optional[int],
+    *,
+    filter_schedule: Optional[
+        Sequence[tuple[int, str, AbstractSet[GridPoint]]]
+    ] = None,
 ) -> bool:
-    max_layer = max(
-        socle_filter_r or 0,
-        radical_filter_r or 0,
+    return (
+        _first_failed_layer_filter_from_ranges(
+            sources,
+            sinks,
+            column_ranges,
+            module_socle_layer_supports,
+            socle_filter_r,
+            module_radical_layer_supports,
+            radical_filter_r,
+            filter_schedule=filter_schedule,
+        )
+        is None
     )
-    if max_layer < 1:
-        return True
+
+
+def _first_failed_layer_filter_from_ranges(
+    sources: Sequence[GridPoint],
+    sinks: Sequence[GridPoint],
+    column_ranges: Sequence[Optional[tuple[int, int]]],
+    module_socle_layer_supports: Optional[Mapping[int, set[GridPoint]]],
+    socle_filter_r: Optional[int],
+    module_radical_layer_supports: Optional[Mapping[int, set[GridPoint]]],
+    radical_filter_r: Optional[int],
+    *,
+    filter_schedule: Optional[
+        Sequence[tuple[int, str, AbstractSet[GridPoint]]]
+    ] = None,
+) -> Optional[str]:
+    """Return the first failing layer-filter family, if any.
+
+    The result preserves the existing filter order, so a candidate that fails
+    both families is attributed to the check that rejected it first.
+    """
+    schedule = (
+        _build_layer_filter_schedule(
+            module_socle_layer_supports,
+            socle_filter_r,
+            module_radical_layer_supports,
+            radical_filter_r,
+        )
+        if filter_schedule is None
+        else filter_schedule
+    )
+    if not schedule:
+        return None
     bounds = _column_ranges_bounds(column_ranges)
     if bounds is None:
-        return True
+        return None
 
-    for layer in range(1, max_layer + 1):
-        checks: list[tuple[int, str]] = []
-        if module_socle_layer_supports is not None and socle_filter_r is not None and layer <= socle_filter_r:
-            checks.append((len(module_socle_layer_supports.get(layer, ())), "socle"))
-        if (
-            module_radical_layer_supports is not None
-            and radical_filter_r is not None
-            and layer <= radical_filter_r
+    for layer, filter_name, allowed in schedule:
+        if filter_name == "socle":
+            if not _passes_socle_layer_from_ranges(
+                sinks,
+                column_ranges,
+                module_socle_layer_supports or {},
+                layer,
+                bounds=bounds,
+                allowed_points=allowed,
+            ):
+                return "socle"
+        elif not _passes_radical_layer_from_ranges(
+            sources,
+            column_ranges,
+            module_radical_layer_supports or {},
+            layer,
+            bounds=bounds,
+            allowed_points=allowed,
         ):
-            checks.append((len(module_radical_layer_supports.get(layer, ())), "radical"))
-
-        for _support_size, filter_name in sorted(checks):
-            if filter_name == "socle":
-                if not _passes_socle_layer_from_ranges(
-                    sinks,
-                    column_ranges,
-                    module_socle_layer_supports or {},
-                    layer,
-                    bounds=bounds,
-                ):
-                    return False
-            else:
-                if not _passes_radical_layer_from_ranges(
-                    sources,
-                    column_ranges,
-                    module_radical_layer_supports or {},
-                    layer,
-                    bounds=bounds,
-                ):
-                    return False
-    return True
+            return "radical"
+    return None
 
 
 def _passes_socle_layer_from_ranges(
@@ -2562,43 +5098,76 @@ def _passes_socle_layer_from_ranges(
     layer: int,
     *,
     bounds: Optional[_ColumnRangeBounds] = None,
+    allowed_points: Optional[AbstractSet[GridPoint]] = None,
 ) -> bool:
     if layer < 1:
         return True
     height = layer - 1
-    allowed = module_socle_layer_supports.get(layer, set())
+    allowed = (
+        module_socle_layer_supports.get(layer, _EMPTY_GRID_POINTS)
+        if allowed_points is None
+        else allowed_points
+    )
     if bounds is None:
         bounds = _column_ranges_bounds(column_ranges)
     if bounds is None:
         return True
 
-    seen: set[GridPoint] = set()
+    compact_ranges = (
+        column_ranges if isinstance(column_ranges, _CompactColumnRanges) else None
+    )
+    width = compact_ranges.width if compact_ranges is not None else len(column_ranges)
+    segment_ends = compact_ranges._segment_ends if compact_ranges is not None else ()
+    segments = compact_ranges.segments if compact_ranges is not None else ()
+    seen: Optional[set[GridPoint]] = set() if len(sinks) > 1 else None
     for sink in sinks:
         sink_x, sink_y = sink
-        y_start = max(bounds.min_y, sink_y - height)
-        y_end = min(sink_y, bounds.max_y)
-        x_start = max(bounds.min_x, sink_x - height)
-        x_end = min(sink_x, bounds.max_x)
-        if y_end - y_start <= x_end - x_start:
-            iterator = (
-                (sink_x - (height - (sink_y - y_coord)), y_coord)
-                for y_coord in range(y_start, y_end + 1)
+        y_start = sink_y - height
+        if y_start < bounds.min_y:
+            y_start = bounds.min_y
+        y_end = sink_y if sink_y < bounds.max_y else bounds.max_y
+        x_start = sink_x - height
+        if x_start < bounds.min_x:
+            x_start = bounds.min_x
+        x_end = sink_x if sink_x < bounds.max_x else bounds.max_x
+        iterate_y = y_end - y_start <= x_end - x_start
+        coordinate_start = y_start if iterate_y else x_start
+        coordinate_end = y_end if iterate_y else x_end
+        for coordinate in range(coordinate_start, coordinate_end + 1):
+            if iterate_y:
+                y_coord = coordinate
+                x_coord = sink_x - (height - (sink_y - y_coord))
+            else:
+                x_coord = coordinate
+                y_coord = sink_y - (height - (sink_x - x_coord))
+            if x_coord < 0 or x_coord >= width:
+                continue
+            point = (x_coord, y_coord)
+            if seen is not None and point in seen:
+                continue
+            value = (
+                segments[bisect_right(segment_ends, x_coord)][2]
+                if compact_ranges is not None
+                else column_ranges[x_coord]
             )
-        else:
-            iterator = (
-                (x_coord, sink_y - (height - (sink_x - x_coord)))
-                for x_coord in range(x_start, x_end + 1)
-            )
-        for point in iterator:
-            if _socle_shell_point_fails(
-                point,
-                sinks,
-                column_ranges,
-                allowed,
-                layer,
-                seen,
-            ):
-                return False
+            if value is None or y_coord < value[0] or y_coord > value[1]:
+                continue
+            if seen is not None:
+                seen.add(point)
+            if point in allowed:
+                continue
+
+            reaches_expected_height = False
+            for other_sink_x, other_sink_y in sinks:
+                if x_coord > other_sink_x or y_coord > other_sink_y:
+                    continue
+                distance = (other_sink_x - x_coord) + (other_sink_y - y_coord)
+                if distance > height:
+                    break
+                reaches_expected_height |= distance == height
+            else:
+                if reaches_expected_height:
+                    return False
     return True
 
 
@@ -2632,78 +5201,77 @@ def _passes_radical_layer_from_ranges(
     layer: int,
     *,
     bounds: Optional[_ColumnRangeBounds] = None,
+    allowed_points: Optional[AbstractSet[GridPoint]] = None,
 ) -> bool:
     if layer < 1:
         return True
     depth = layer - 1
-    allowed = module_radical_layer_supports.get(layer, set())
+    allowed = (
+        module_radical_layer_supports.get(layer, _EMPTY_GRID_POINTS)
+        if allowed_points is None
+        else allowed_points
+    )
     if bounds is None:
         bounds = _column_ranges_bounds(column_ranges)
     if bounds is None:
         return True
 
-    seen: set[GridPoint] = set()
+    compact_ranges = (
+        column_ranges if isinstance(column_ranges, _CompactColumnRanges) else None
+    )
+    width = compact_ranges.width if compact_ranges is not None else len(column_ranges)
+    segment_ends = compact_ranges._segment_ends if compact_ranges is not None else ()
+    segments = compact_ranges.segments if compact_ranges is not None else ()
+    seen: Optional[set[GridPoint]] = set() if len(sources) > 1 else None
     for source in sources:
         source_x, source_y = source
-        y_start = max(bounds.min_y, source_y)
-        y_end = min(bounds.max_y, source_y + depth)
-        x_start = max(bounds.min_x, source_x)
-        x_end = min(bounds.max_x, source_x + depth)
-        if y_end - y_start <= x_end - x_start:
-            iterator = (
-                (source_x + (depth - (y_coord - source_y)), y_coord)
-                for y_coord in range(y_start, y_end + 1)
+        y_start = source_y if source_y > bounds.min_y else bounds.min_y
+        y_end = source_y + depth
+        if y_end > bounds.max_y:
+            y_end = bounds.max_y
+        x_start = source_x if source_x > bounds.min_x else bounds.min_x
+        x_end = source_x + depth
+        if x_end > bounds.max_x:
+            x_end = bounds.max_x
+        iterate_y = y_end - y_start <= x_end - x_start
+        coordinate_start = y_start if iterate_y else x_start
+        coordinate_end = y_end if iterate_y else x_end
+        for coordinate in range(coordinate_start, coordinate_end + 1):
+            if iterate_y:
+                y_coord = coordinate
+                x_coord = source_x + (depth - (y_coord - source_y))
+            else:
+                x_coord = coordinate
+                y_coord = source_y + (depth - (x_coord - source_x))
+            if x_coord < 0 or x_coord >= width:
+                continue
+            point = (x_coord, y_coord)
+            if seen is not None and point in seen:
+                continue
+            value = (
+                segments[bisect_right(segment_ends, x_coord)][2]
+                if compact_ranges is not None
+                else column_ranges[x_coord]
             )
-        else:
-            iterator = (
-                (x_coord, source_y + (depth - (x_coord - source_x)))
-                for x_coord in range(x_start, x_end + 1)
-            )
-        for point in iterator:
-            if _radical_shell_point_fails(
-                point,
-                sources,
-                column_ranges,
-                allowed,
-                layer,
-                seen,
-            ):
-                return False
+            if value is None or y_coord < value[0] or y_coord > value[1]:
+                continue
+            if seen is not None:
+                seen.add(point)
+            if point in allowed:
+                continue
+
+            reaches_expected_depth = False
+            for other_source_x, other_source_y in sources:
+                if other_source_x > x_coord or other_source_y > y_coord:
+                    continue
+                distance = (x_coord - other_source_x) + (y_coord - other_source_y)
+                if distance > depth:
+                    break
+                reaches_expected_depth |= distance == depth
+            else:
+                if reaches_expected_depth:
+                    return False
     return True
-
-
-def _socle_shell_point_fails(
-    point: GridPoint,
-    sinks: Sequence[GridPoint],
-    column_ranges: Sequence[Optional[tuple[int, int]]],
-    allowed: set[GridPoint],
-    layer: int,
-    seen: set[GridPoint],
-) -> bool:
-    x_coord, _y_coord = point
-    if x_coord < 0 or x_coord >= len(column_ranges):
-        return False
-    if point in seen or not _point_in_column_ranges(point, column_ranges):
-        return False
-    seen.add(point)
-    return _interval_height_from_sinks(point, sinks) == layer - 1 and point not in allowed
-
-
-def _radical_shell_point_fails(
-    point: GridPoint,
-    sources: Sequence[GridPoint],
-    column_ranges: Sequence[Optional[tuple[int, int]]],
-    allowed: set[GridPoint],
-    layer: int,
-    seen: set[GridPoint],
-) -> bool:
-    x_coord, _y_coord = point
-    if x_coord < 0 or x_coord >= len(column_ranges):
-        return False
-    if point in seen or not _point_in_column_ranges(point, column_ranges):
-        return False
-    seen.add(point)
-    return _interval_depth_from_sources(point, sources) == layer - 1 and point not in allowed
 
 
 def _generate_antichains(
@@ -2922,9 +5490,15 @@ def _proper_sources_sinks_from_extrema_2d(
     sinks: Sequence[GridPoint],
     bounds: GridBounds,
 ) -> tuple[tuple[GridPoint, ...], tuple[GridPoint, ...]]:
-    max_x, max_y = bounds.max_grade
-    y_bound = max_y + 1
     raw_segments = _lower_upper_segments(sources, sinks, bounds)
+    return _proper_sources_sinks_from_raw_segments(raw_segments, bounds)
+
+
+def _proper_sources_sinks_from_raw_segments(
+    raw_segments: Sequence[tuple[int, int, Optional[int], Optional[int]]],
+    bounds: GridBounds,
+) -> tuple[tuple[GridPoint, ...], tuple[GridPoint, ...]]:
+    y_bound = bounds.max_grade[1] + 1
 
     src_uuset = []
     best_up_y = y_bound
@@ -3522,6 +6096,8 @@ def _point_in_column_ranges(
     point: GridPoint,
     column_ranges: Sequence[Optional[tuple[int, int]]],
 ) -> bool:
+    if isinstance(column_ranges, _CompactColumnRanges):
+        return column_ranges.contains(point)
     x_coord, y_coord = point
     if x_coord < 0 or x_coord >= len(column_ranges):
         return False
@@ -4509,6 +7085,347 @@ class _GF2IncrementalRank:
                 return True
             value ^= basis_vector
         return False
+
+    def contains(self, vector: int) -> bool:
+        """Return whether ``vector`` lies in the current GF(2) span."""
+
+        value = vector
+        while value:
+            pivot = value.bit_length() - 1
+            basis_vector = self._basis_by_pivot.get(pivot)
+            if basis_vector is None:
+                return False
+            value ^= basis_vector
+        return True
+
+    def quotient_coordinate_images(self, dimension: int) -> tuple[int, ...]:
+        """Return images of standard coordinates modulo the current span.
+
+        The result uses the non-pivot coordinates, in increasing order, as a
+        compact basis of the quotient. For any vector ``v``, XOR-ing the
+        returned images of its set bits gives its quotient class; that class is
+        zero exactly when ``v`` lies in this basis span.
+        """
+
+        if dimension < 0:
+            raise ValueError("GF(2) quotient dimension must be nonnegative.")
+        for pivot, basis_vector in self._basis_by_pivot.items():
+            if pivot >= dimension or basis_vector >> dimension:
+                raise ValueError(
+                    "GF(2) basis contains a coordinate outside the quotient dimension."
+                )
+
+        images = [0] * dimension
+        quotient_index = 0
+        for coordinate in range(dimension):
+            if coordinate not in self._basis_by_pivot:
+                images[coordinate] = 1 << quotient_index
+                quotient_index += 1
+
+        # Each echelon vector has only coordinates below its highest pivot, so
+        # increasing pivot order guarantees every required image is available.
+        for pivot in sorted(self._basis_by_pivot):
+            remainder = self._basis_by_pivot[pivot] ^ (1 << pivot)
+            image = 0
+            while remainder:
+                lowest_bit = remainder & -remainder
+                coordinate = lowest_bit.bit_length() - 1
+                image ^= images[coordinate]
+                remainder ^= lowest_bit
+            images[pivot] = image
+        return tuple(images)
+
+
+def _projective_top_quotient_mask_at_sink(
+    quotient_coordinate_images: Sequence[int],
+    sink: GridPoint,
+    source_points: tuple[GridPoint, ...],
+    p0_indices_by_grade: Mapping[GridPoint, Sequence[int]],
+    candidate_source_mask: Optional[int] = None,
+    eligible_p0_events: Optional[
+        Callable[[int, int], Sequence[tuple[int, int, int]]]
+    ] = None,
+) -> int:
+    """Return sources whose associated-top class can survive at ``sink``.
+
+    For each comparable source ``a``, this tests whether adding the exact
+    ``P_0(a)`` block increases the rank of
+    ``im(alpha(sink)) + span(P_0(c): c < a)``. The relation span has already
+    been quotiented out of every coordinate image. Sources are grouped along
+    the smaller coordinate family and swept along the other coordinate, so
+    the strict-lower-grade quotient basis is insertion-only inside each group.
+    """
+
+    full_source_mask = (1 << len(source_points)) - 1
+    compatible_mask = (
+        full_source_mask
+        if candidate_source_mask is None
+        else candidate_source_mask & full_source_mask
+    )
+    comparable_sources = tuple(
+        (source_index, source)
+        for source_index, source in enumerate(source_points)
+        if (compatible_mask >> source_index) & 1 and _leq(source, sink)
+    )
+    if not comparable_sources:
+        return compatible_mask
+
+    distinct_x = len({source[0] for _source_index, source in comparable_sources})
+    distinct_y = len({source[1] for _source_index, source in comparable_sources})
+    fixed_axis = 0 if distinct_x <= distinct_y else 1
+    sweep_axis = 1 - fixed_axis
+    source_groups: dict[int, list[tuple[int, GridPoint]]] = {}
+    for source_index, source in comparable_sources:
+        source_groups.setdefault(source[fixed_axis], []).append(
+            (source_index, source)
+        )
+
+    if eligible_p0_events is None:
+        raise ValueError("eligible_p0_events is required for top-quotient sweeps.")
+    for fixed_coordinate, group_sources in source_groups.items():
+        basis = _GF2IncrementalRank()
+        eligible_p0 = eligible_p0_events(
+            fixed_axis,
+            fixed_coordinate,
+        )
+        cursor = 0
+        for source_index, source in sorted(
+            group_sources,
+            key=lambda item: item[1][sweep_axis],
+        ):
+            sweep_coordinate = source[sweep_axis]
+            while (
+                cursor < len(eligible_p0)
+                and eligible_p0[cursor][0] < sweep_coordinate
+            ):
+                basis.add(quotient_coordinate_images[eligible_p0[cursor][2]])
+                cursor += 1
+
+            equal_end = cursor
+            while (
+                equal_end < len(eligible_p0)
+                and eligible_p0[equal_end][0] == sweep_coordinate
+            ):
+                _p0_sweep, p0_fixed, p0_index = eligible_p0[equal_end]
+                if p0_fixed < fixed_coordinate:
+                    basis.add(quotient_coordinate_images[p0_index])
+                equal_end += 1
+
+            exact_indices = p0_indices_by_grade.get(source, ())
+            if not exact_indices or all(
+                basis.contains(quotient_coordinate_images[p0_index])
+                for p0_index in exact_indices
+            ):
+                compatible_mask &= ~(1 << source_index)
+
+            # Exact P_0(source) belongs to the lower-grade space for every
+            # later source in this fixed-coordinate sweep.
+            for p0_index in exact_indices:
+                basis.add(quotient_coordinate_images[p0_index])
+            cursor = equal_end
+
+    return compatible_mask
+
+
+def build_projective_top_to_sink_index(
+    presentation: ProjectivePresentationData,
+    source_points: Iterable[GridPoint],
+    sink_points: Iterable[GridPoint],
+) -> ProjectiveTopToSinkIndex:
+    """Build the associated-top survival necessary-condition index over GF(2).
+
+    For a comparable pair ``a <= b``, the bit is cleared exactly when
+    ``E_a`` is contained in ``im(alpha(b)) + L_<a``, where ``E_a`` is spanned
+    by all ``P_0`` coordinates born exactly at ``a`` and ``L_<a`` by the
+    coordinates born at grades ``c <= a, c != a``. If an interval summand has
+    source ``a`` and contains ``b``, its associated-top quotient at ``b`` must
+    be nonzero; consequently this containment is a rigorous one-sided zero
+    certificate. Passing the test is necessary, not sufficient.
+
+    The presentation must describe actual relations of the module. Minimality
+    is not required for safety, but every sparse entry must define a
+    homogeneous projective map. This implementation deliberately supports only
+    GF(2), matching the bit-vector rank routines used by the multiplicity code.
+    """
+
+    if presentation.field != "GF(2)":
+        raise ValueError(
+            "Projective top-to-sink pruning currently supports GF(2), got "
+            f"{presentation.field}."
+        )
+    normalized_sources = _normalize_points(source_points)
+    normalized_sinks = _normalize_points(sink_points)
+    presentation_source_points = tuple(sorted(set(presentation.p0_grades)))
+    if normalized_sources != presentation_source_points:
+        raise ValueError(
+            "Projective top-to-sink source points must equal the distinct P_0 grades."
+        )
+    for sink in normalized_sinks:
+        if not presentation.bounds.contains(sink):
+            raise ValueError(
+                f"Projective top-to-sink sink {sink} lies outside {presentation.bounds}."
+            )
+
+    p0_indices_by_grade: dict[GridPoint, tuple[int, ...]] = {}
+    mutable_p0_indices: dict[GridPoint, list[int]] = {}
+    for p0_index, grade in enumerate(presentation.p0_grades):
+        mutable_p0_indices.setdefault(grade, []).append(p0_index)
+    p0_indices_by_grade = {
+        grade: tuple(indices)
+        for grade, indices in mutable_p0_indices.items()
+    }
+
+    column_masks = _column_row_masks(presentation.matrix_columns)
+    for p1_index, rows in enumerate(presentation.matrix_columns):
+        p1_grade = presentation.p1_grades[p1_index]
+        for p0_index in rows:
+            p0_grade = presentation.p0_grades[p0_index]
+            if not _leq(p0_grade, p1_grade):
+                raise ValueError(
+                    "Projective top-to-sink pruning requires homogeneous matrix "
+                    f"entries, but P_1 grade {p1_grade} maps to P_0 grade {p0_grade}."
+                )
+
+    p0_events_by_fixed_axis = (
+        tuple(
+            sorted(
+                (grade[1], grade[0], p0_index)
+                for p0_index, grade in enumerate(presentation.p0_grades)
+            )
+        ),
+        tuple(
+            sorted(
+                (grade[0], grade[1], p0_index)
+                for p0_index, grade in enumerate(presentation.p0_grades)
+            )
+        ),
+    )
+    eligible_p0_cache: dict[
+        tuple[int, int],
+        tuple[tuple[int, int, int], ...],
+    ] = {}
+    cached_reference_count = 0
+
+    def eligible_p0_events(
+        fixed_axis: int,
+        fixed_coordinate: int,
+    ) -> tuple[tuple[int, int, int], ...]:
+        nonlocal cached_reference_count
+        cache_key = (fixed_axis, fixed_coordinate)
+        cached = eligible_p0_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        eligible = tuple(
+            event
+            for event in p0_events_by_fixed_axis[fixed_axis]
+            if event[1] <= fixed_coordinate
+        )
+        if (
+            cached_reference_count + len(eligible)
+            <= _PROJECTIVE_TOP_TO_SINK_CACHE_MAX_REFERENCES
+        ):
+            eligible_p0_cache[cache_key] = eligible
+            cached_reference_count += len(eligible)
+        return eligible
+
+    compatible_masks_by_sink: dict[GridPoint, int] = {}
+
+    def record_mask(sink: GridPoint, relation_basis: _GF2IncrementalRank) -> None:
+        # The relation-only condition is much cheaper and is a subset of the
+        # strong top-quotient failures.  On large presentations it eliminates
+        # most sources before the lower-grade sweeps below.
+        weak_survivor_mask = (1 << len(normalized_sources)) - 1
+        for source_index, source in enumerate(normalized_sources):
+            if not _leq(source, sink):
+                continue
+            if all(
+                relation_basis.contains(1 << p0_index)
+                for p0_index in p0_indices_by_grade[source]
+            ):
+                weak_survivor_mask &= ~(1 << source_index)
+        if not any(
+            (weak_survivor_mask >> source_index) & 1
+            and _leq(source, sink)
+            for source_index, source in enumerate(normalized_sources)
+        ):
+            compatible_masks_by_sink[sink] = weak_survivor_mask
+            return
+
+        quotient_images = relation_basis.quotient_coordinate_images(
+            len(presentation.p0_grades)
+        )
+        compatible_masks_by_sink[sink] = _projective_top_quotient_mask_at_sink(
+            quotient_images,
+            sink,
+            normalized_sources,
+            p0_indices_by_grade,
+            candidate_source_mask=weak_survivor_mask,
+            eligible_p0_events=eligible_p0_events,
+        )
+
+    # Along the top and right boundaries the evaluated relation spaces are
+    # nested. Reusing one incremental alpha basis avoids rebuilding the same
+    # elimination state for every boundary sink. Interior sinks use the exact
+    # generic fallback below.
+    max_x, max_y = presentation.bounds.max_grade
+    top_sinks = tuple(
+        sink for sink in normalized_sinks
+        if sink[1] == max_y
+    )
+    right_sinks = tuple(
+        sink for sink in normalized_sinks
+        if sink[0] == max_x and sink[1] != max_y
+    )
+    interior_sinks = tuple(
+        sink for sink in normalized_sinks
+        if sink[1] != max_y and sink[0] != max_x
+    )
+
+    top_columns = sorted(
+        (grade[0], column_masks[p1_index])
+        for p1_index, grade in enumerate(presentation.p1_grades)
+    )
+    relation_basis = _GF2IncrementalRank()
+    column_cursor = 0
+    for sink in top_sinks:
+        while (
+            column_cursor < len(top_columns)
+            and top_columns[column_cursor][0] <= sink[0]
+        ):
+            relation_basis.add(top_columns[column_cursor][1])
+            column_cursor += 1
+        record_mask(sink, relation_basis)
+
+    right_columns = sorted(
+        (grade[1], column_masks[p1_index])
+        for p1_index, grade in enumerate(presentation.p1_grades)
+    )
+    relation_basis = _GF2IncrementalRank()
+    column_cursor = 0
+    for sink in right_sinks:
+        while (
+            column_cursor < len(right_columns)
+            and right_columns[column_cursor][0] <= sink[1]
+        ):
+            relation_basis.add(right_columns[column_cursor][1])
+            column_cursor += 1
+        record_mask(sink, relation_basis)
+
+    for sink in interior_sinks:
+        relation_basis = _GF2IncrementalRank()
+        for p1_index, p1_grade in enumerate(presentation.p1_grades):
+            if _leq(p1_grade, sink):
+                relation_basis.add(column_masks[p1_index])
+        record_mask(sink, relation_basis)
+
+    return ProjectiveTopToSinkIndex(
+        source_points=normalized_sources,
+        sink_points=normalized_sinks,
+        compatible_source_masks_by_sink=tuple(
+            compatible_masks_by_sink[sink]
+            for sink in normalized_sinks
+        ),
+    )
 
 
 def _default_output_path(projective_txt: PathLike) -> Path:
