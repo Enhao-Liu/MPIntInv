@@ -238,14 +238,14 @@ generators when several generators have the same grade.
 | Two circles | `643 x 200` | 79 | 79 | 73 | 152 |
 | Chromatic four circles | `1870 x 2` | 409 | 409 | 388 | 625 |
 
-| Data set | Additional filters | Intervals evaluated | Nonzero multiplicities | Total time | Observed peak aggregate RSS |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Two circles | Socle | 76 | 63 | 0.93s | 83.2 MiB |
-| Two circles | Socle + radical | 70 | 63 | 1.49s | 96.7 MiB |
-| Two circles | None | 153 | 63 | 0.036s | 70.3 MiB |
-| Chromatic four circles | Socle | 7,991 | 393 | 15.70s | 118.4 MiB |
-| Chromatic four circles | Socle + radical | 1,530 | 393 | 5.04s | 113.1 MiB |
-| Chromatic four circles | None | 333,146 | 393 | 2m12.27s | 197.0 MiB |
+| Data set | Additional filters | Nonzero multiplicities | Total time | Observed peak aggregate RSS |
+| --- | --- | ---: | ---: | ---: |
+| Two circles | Socle | 63 | 0.93s | 83.2 MiB |
+| Two circles | Socle + radical | 63 | 1.49s | 96.7 MiB |
+| Two circles | None | 63 | 0.036s | 70.3 MiB |
+| Chromatic four circles | Socle | 393 | 15.70s | 118.4 MiB |
+| Chromatic four circles | Socle + radical | 393 | 5.04s | 113.1 MiB |
+| Chromatic four circles | None | 393 | 2m12.27s | 197.0 MiB |
 
 Automatic mode selected the projective formula in all six single-worker runs.
 All filter configurations for a given data set produced identical nonzero
